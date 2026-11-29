@@ -1,0 +1,59 @@
+{
+  "user_name": "你",
+  "notify_title": "Body Sense",
+  "state_dir": "~/storage/shared/body-sense-bridge",
+  "poll_interval_minutes": 15,
+  "data_gap_minutes": 180,
+  "quiet_hours": {
+    "start": "23:00",
+    "end": "07:30"
+  },
+  "wake_mode": "operit_intent",
+  "enable_local_notify_on_high": true,
+  "operit": {
+    "package": "com.ai.assistance.operit",
+    "chat_id": "",
+    "group": "",
+    "show_floating": false,
+    "timeout_ms": 60000
+  },
+  "android_intent": {
+    "action": "com.example.ai.ACTION_MESSAGE",
+    "package": "com.example.ai",
+    "extras": {
+      "message": "{message}",
+      "event": "{reason}",
+      "state_file": "{state_file}"
+    }
+  },
+  "webhook": {
+    "url": "http://127.0.0.1:8000/api/body-sense",
+    "headers": {},
+    "include_state": false,
+    "timeout_seconds": 15
+  },
+  "weather": {
+    "enabled": false,
+    "city": "Beijing",
+    "lat": null,
+    "lon": null,
+    "refresh_minutes": 60,
+    "temp_drop_alert_c": 6.0
+  },
+  "events_enabled": {
+    "wake_up": true,
+    "nap_wake": true,
+    "sleep_onset": true,
+    "workout_done": true,
+    "activity_active": true,
+    "steps_milestone": true,
+    "stress_high": true,
+    "spo2_low": true,
+    "hr_abnormal": true,
+    "abnormal_hr_event": true,
+    "late_awake": true,
+    "menstruation_update": true,
+    "data_gap": true,
+    "weather_alert": true
+  }
+}
