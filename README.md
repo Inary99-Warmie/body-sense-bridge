@@ -16,6 +16,7 @@
   - `webhook`（标准 HTTP POST）：对接 SillyTavern（Termux/PC 酒馆插件）、Aru Host、n8n、Home Assistant 或自建服务端。
   - `android_intent`（通用 Intent 模板）：适配支持外部自动化 Intent 的前端（如 RikkaHub / Aru Agent、Tasker、MacroDroid）。
   - `file_only`（纯文件快照）：将结构化结论写入共享目录 `state.json`，任意能读文件的 AI 工具按需查看即可。
+  - **双向轻敲手腕（可选，AI → 手环）**：开启本地 `notify_server`（HTTP `/ping` + `X-Bridge-Token` 鉴权）或命令行 `poll.py ping`，让 AI 在平时也可以主动通过 `Termux:API` 通知让手环震动一下（夜间自动尊重静默免打扰）。
 
 ---
 
@@ -40,6 +41,7 @@
 - **异常心搏事件**（最高优先级唤醒）与**体测记录**
 - **女性健康（可选非侵入探测）**：复用现有会话尝试读取云端经期记录，接口不支持则自动跳过
 - **本地天气（可选，Open-Meteo）**：免账号、免 API Key、无需开 GPS；支持随早安/出门推送天气，并在白天转雨或骤降降温时主动提醒
+- **随机轻问候窗口与双向轻敲手腕（可选）**：可在设定时段内每天随机抽取少量时间点由终端发起一次轻量唤醒（`random_checkin`，`[SILENT]` 不带异常标签，平时很少多费 Token）；也支持开启本地 `notify_server`（`HTTP /ping`）或 `poll.py ping`，由 AI 主动通过 `Termux:API` 轻敲手腕（见 [FRONTEND_GUIDE.md](docs/FRONTEND_GUIDE.md) 第 5 节）
 
 ---
 

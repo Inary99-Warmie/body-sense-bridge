@@ -113,6 +113,48 @@
 
 ---
 
+## 5. 双向交互：让 AI 主动“轻敲你的手腕”（AI → 手环）
+
+除了手环变化唤醒 AI，前哨还内置了两项反向交互能力，默认关闭、可在 `config.json` 按需开启（如使用 `Termux:API` 推送，请在小米运动健康“消息通知”中勾选放行 **Termux:API**）：
+
+### ① 下行震动手环接口（`notify_server` & `poll.py ping`）
+在 `config.json` 中启用：
+```json
+{
+  "notify_server": {
+    "enabled": true,
+    "host": "127.0.0.1",
+    "port": 18765,
+    "token": "请换成你自己的随机口令"
+  }
+}
+```
+- **任意本地或局域网 AI 前端**（如 Operit、SillyTavern、Aru Host、或桌面端 Agent）只要向 `http://手机IP:18765/ping` 发送：
+  ```json
+  {"title": "小助手", "message": "忙完了吗，记得喝口水"}
+  ```
+  （请求头带 `X-Bridge-Token: 你的口令`），手环便会震动亮屏弹出这句话。
+- 本机脚本或支持命令行工具的前端也可直接执行：`python poll.py ping "想说的话"`。
+- **睡眠防吵保护**：处于 `quiet_hours` 或已推演出夜间入睡且尚未醒来时，普通请求会自动返回 `{"deferred": true}` 温柔拦截，防止半夜震醒（传 `"force": true` 可例外穿透）。
+- **安全护栏**：绑定非 `127.0.0.1` 地址时必须设置 `token`，否则脚本会自动强制退回本机监听。
+
+### ② 随机想念窗口（`random_checkin`）
+如果不希望花钱开高频定时巡游，又想让手机端的 AI 偶尔在白天主动挑随机时间找你说句话：
+```json
+{
+  "random_checkin": {
+    "enabled": true,
+    "daily_count": 2,
+    "window_start": "10:00",
+    "window_end": "22:00",
+    "min_gap_hours": 3
+  }
+}
+```
+每天会在白天窗口内随机生成几个飘忽时点，温和触发一次带 `[SILENT]` 退出选项的自由唤醒——AI 觉得有话想说时可以直接回复震动你手环，不想打扰时回 `[SILENT]` 即可，既有人味又极省 Token。
+
+---
+
 ## `state.json` 字段速览（Schema v2）
 
 - `updated_at`：最新同步时间

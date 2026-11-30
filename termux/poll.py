@@ -13,17 +13,22 @@
   python poll.py run          # 常驻周期轮询
   python poll.py status       # 打印当前本地缓存快照
   python poll.py test-wake    # 发送一条测试消息验证前端唤醒通道
+  python poll.py ping "内容"  # 直接通过 Termux:API 发一条手环震动消息
 """
 
 import asyncio
+import hmac
 import inspect
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -1003,6 +1008,11 @@ def evaluate_events(q, now: datetime, state: dict, baseline: dict, cursor: dict,
     cursor["last_steps"] = cur_steps
     cursor["last_steps_day"] = today
 
+    # 15. 随机想念窗口（每天随机挑 1~2 个白天闲暇时点温柔问 AI 要不要说话）
+    rc_ev = evaluate_random_checkin(now, state, cursor, cfg)
+    if rc_ev:
+        events.append(rc_ev)
+
     if events:
         hist = cursor.get("recent_events", [])
         stamp = now.strftime("%m-%d %H:%M")
@@ -1011,6 +1021,74 @@ def evaluate_events(q, now: datetime, state: dict, baseline: dict, cursor: dict,
         cursor["recent_events"] = hist[:20]
 
     return events
+
+
+def _hhmm_to_minutes(hhmm: str, default: int) -> int:
+    try:
+        h, m = str(hhmm).strip().split(":")
+        return max(0, min(23, int(h))) * 60 + max(0, min(59, int(m)))
+    except Exception:
+        return default
+
+
+def _minutes_to_hhmm(mins: int) -> str:
+    return f"{mins // 60:02d}:{mins % 60:02d}"
+
+
+def _ensure_daily_checkin_plan(cursor: dict, today: str, rc_cfg: dict) -> list[str]:
+    plan = cursor.get("checkin_plan") or {}
+    count = max(0, min(4, int(_to_num(rc_cfg.get("daily_count")) or 2)))
+    start_m = _hhmm_to_minutes(rc_cfg.get("window_start", "10:00"), 600)
+    end_m = _hhmm_to_minutes(rc_cfg.get("window_end", "22:00"), 1320)
+    gap_m = max(60, int((_to_num(rc_cfg.get("min_gap_hours")) or 3) * 60))
+
+    if plan.get("day") == today and isinstance(plan.get("times"), list):
+        return plan["times"]
+
+    if count == 0 or end_m <= start_m + 30:
+        cursor["checkin_plan"] = {"day": today, "times": [], "fired": []}
+        return []
+
+    chosen: list[int] = []
+    for _ in range(80):
+        if len(chosen) >= count:
+            break
+        cand = random.randint(start_m, end_m)
+        if all(abs(cand - x) >= gap_m for x in chosen):
+            chosen.append(cand)
+    times = [_minutes_to_hhmm(m) for m in sorted(chosen)]
+    cursor["checkin_plan"] = {"day": today, "times": times, "fired": []}
+    return times
+
+
+def evaluate_random_checkin(now: datetime, state: dict, cursor: dict, cfg: dict) -> dict | None:
+    rc_cfg = cfg.get("random_checkin") or {}
+    if not isinstance(rc_cfg, dict) or not rc_cfg.get("enabled"):
+        return None
+    if is_quiet_hours(now, cfg):
+        return None
+
+    today = now.strftime("%Y-%m-%d")
+    times = _ensure_daily_checkin_plan(cursor, today, rc_cfg)
+    plan = cursor["checkin_plan"]
+    fired = set(plan.get("fired") or [])
+    now_m = now.hour * 60 + now.minute
+
+    for t_str in times:
+        if t_str in fired:
+            continue
+        t_m = _hhmm_to_minutes(t_str, -1)
+        if 0 <= (now_m - t_m) <= 90:
+            fired.add(t_str)
+            plan["fired"] = sorted(fired)
+            uname = str(cfg.get("user_name") or "你")
+            return {
+                "reason": "random_checkin",
+                "priority": "normal",
+                "quiet": False,
+                "message": f"自由想念时刻（{now.strftime('%H:%M')}）：现在没有异常告警，只是给 AI 一个随机闲暇窗口决定要不要和{uname}说句话",
+            }
+    return None
 
 
 # ---------- 前端投递插座（Operit / 通用 Intent / Webhook / 纯文件） ----------
@@ -1043,8 +1121,12 @@ def build_wake_prompt(events: list[dict], state: dict, cfg: dict | None = None) 
     if snap:
         lines.append("当前快照：" + " | ".join(snap))
     any_quiet = all(ev.get("quiet") for ev in events)
+    only_checkin = len(events) == 1 and events[0].get("reason") == "random_checkin"
     if any_quiet:
         lines.append(f"完整快照在 {state_file}。当前为夜间/静默事件，仅知晓即可，请勿创建系统日程或发震动通知打扰。")
+    elif only_checkin:
+        uname = str(cfg.get("user_name") or "你")
+        lines.append(f"完整快照在 {state_file}。结合当前状态和天气，如果你此刻想对{uname}说句贴心话或轻震一下手环，直接自然回复即可；如果没什么想说的，只回复 [SILENT] 不必打扰。")
     else:
         lines.append(f"完整快照在 {state_file}。请按需直接自然回复即可（如已开启通知转发，你的回复通知会推送至手环，无需额外创建系统日程）。")
     return "\n".join(lines)
@@ -1319,6 +1401,132 @@ async def poll_once() -> dict:
                 await res
 
 
+# ---------- 下行敲手腕（AI 主动震动手环发通知） ----------
+
+def _is_sleeping_now(now: datetime, cfg: dict) -> bool:
+    if is_quiet_hours(now, cfg):
+        return True
+    cursor = _load_json(CURSOR_FILE, {})
+    onset_ts = (cursor.get("cooldowns") or {}).get("sleep_onset")
+    onset_dt = _parse_dt(onset_ts)
+    if onset_dt and 0 <= (now - onset_dt).total_seconds() <= 8 * 3600:
+        _, state_file, _, _ = get_state_paths(cfg)
+        st = _load_json(state_file, {})
+        sl_end = _parse_dt(((st.get("sleep_last_night") or {}).get("end_at")))
+        if not sl_end or sl_end < onset_dt:
+            return True
+    return False
+
+
+def send_wrist_ping(
+    message: str,
+    title: str | None = None,
+    force: bool = False,
+    cfg: dict | None = None,
+) -> tuple[bool, dict]:
+    """通过 Termux:API 发送高优先级通知（由手环官方通道震动提醒）；静默时段自动保护。"""
+    cfg = cfg if cfg is not None else load_user_config()
+    now = local_now()
+    msg = str(message or "").strip()
+    if not msg:
+        return False, {"ok": False, "error": "empty_message"}
+
+    if not force and _is_sleeping_now(now, cfg):
+        return False, {"ok": False, "deferred": True, "reason": "quiet_or_sleeping"}
+
+    final_title = str(title or cfg.get("notify_title") or "Body Sense").strip()
+    notify(final_title, msg, high=True)
+
+    _, _, _, alert_file = get_state_paths(cfg)
+    box = _load_json(alert_file, {"schema": 2, "alerts": []})
+    box["alerts"] = ([{
+        "id": f"{now.strftime('%Y%m%d%H%M%S')}-wrist_ping",
+        "time": now.isoformat(),
+        "reason": "wrist_ping",
+        "priority": "normal",
+        "quiet": False,
+        "message": f"{final_title}: {msg}",
+    }] + box.get("alerts", []))[:30]
+    box["updated_at"] = now.isoformat()
+    _save_json(alert_file, box)
+    return True, {"ok": True, "title": final_title, "sent_at": now.isoformat()}
+
+
+def start_notify_server(cfg: dict | None = None) -> ThreadingHTTPServer | None:
+    """在后台线程启动轻量 HTTP 接收口，供本机或局域网 AI 主动敲手腕。"""
+    cfg = cfg if cfg is not None else load_user_config()
+    scfg = cfg.get("notify_server") or {}
+    if not isinstance(scfg, dict) or not scfg.get("enabled"):
+        return None
+
+    host = str(scfg.get("host") or "127.0.0.1").strip()
+    port = int(_to_num(scfg.get("port")) or 18765)
+    token = str(scfg.get("token") or "").strip()
+    if host not in ("127.0.0.1", "localhost", "::1") and not token:
+        print("安全保护：notify_server 绑定非本机地址时必须配置 token，已自动回退到 127.0.0.1")
+        host = "127.0.0.1"
+
+    class NotifyHandler(BaseHTTPRequestHandler):
+        def _send_json(self, code: int, obj: dict) -> None:
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _check_auth(self) -> bool:
+            if not token:
+                return True
+            hdr = self.headers.get("X-Bridge-Token") or ""
+            if not hdr:
+                auth = self.headers.get("Authorization") or ""
+                if auth.lower().startswith("bearer "):
+                    hdr = auth[7:].strip()
+            return bool(hdr) and hmac.compare_digest(hdr, token)
+
+        def do_GET(self):
+            if self.path.split("?")[0] == "/health":
+                self._send_json(200, {"ok": True, "quiet_now": is_quiet_hours(local_now(), load_user_config())})
+            else:
+                self._send_json(404, {"ok": False, "error": "not_found"})
+
+        def do_POST(self):
+            if self.path.split("?")[0] not in ("/ping", "/notify"):
+                self._send_json(404, {"ok": False, "error": "not_found"})
+                return
+            if not self._check_auth():
+                self._send_json(401, {"ok": False, "error": "unauthorized"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length <= 0 or length > 32768:
+                    raise ValueError("invalid content length")
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                if not isinstance(body, dict):
+                    raise ValueError("json object expected")
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            ok, res = send_wrist_ping(
+                message=str(body.get("message") or ""),
+                title=body.get("title"),
+                force=bool(body.get("force", False)),
+                cfg=load_user_config(),
+            )
+            self._send_json(200 if (ok or res.get("deferred")) else 400, res)
+
+        def log_message(self, *args):
+            pass
+
+    srv = ThreadingHTTPServer((host, port), NotifyHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    print(f"下行敲手腕监听已启动: http://{host}:{srv.server_address[1]}/ping")
+    return srv
+
+
 # ---------- 命令行入口 ----------
 
 async def cmd_once() -> int:
@@ -1357,26 +1565,32 @@ async def cmd_run() -> int:
     interval = get_poll_interval_seconds(cfg)
     title = str(cfg.get("notify_title") or "Body Sense")
     last_notify = 0.0
+    srv = start_notify_server(cfg)
     print(f"常驻循环开始：每 {interval // 60} 分钟一轮（模式: {cfg.get('wake_mode', 'operit_intent')}）。Ctrl+C 停止。")
-    while True:
-        try:
-            state = await poll_once()
-            hr = state.get("heart_rate")
-            stamp = local_now().strftime("%H:%M")
-            if hr:
-                print(f"[{stamp}] OK  心率 {int(hr['bpm'])} bpm（{hr['age_minutes']} 分钟前）")
-            else:
-                print(f"[{stamp}] OK（今天尚无心率样本）")
-        except RuntimeError as exc:
-            print(f"[{local_now():%H:%M}] 需要处理: {exc}")
-            if time.time() - last_notify > 4 * 3600:
-                notify(title, f"需要处理：{exc}。打开 Termux 运行 poll.py login", high=True)
-                last_notify = time.time()
-            await asyncio.sleep(30 * 60)
-            continue
-        except Exception as exc:
-            print(f"[{local_now():%H:%M}] 本轮跳过（网络或临时故障）: {exc}")
-        await asyncio.sleep(interval)
+    try:
+        while True:
+            try:
+                state = await poll_once()
+                hr = state.get("heart_rate")
+                stamp = local_now().strftime("%H:%M")
+                if hr:
+                    print(f"[{stamp}] OK  心率 {int(hr['bpm'])} bpm（{hr['age_minutes']} 分钟前）")
+                else:
+                    print(f"[{stamp}] OK（今天尚无心率样本）")
+            except RuntimeError as exc:
+                print(f"[{local_now():%H:%M}] 需要处理: {exc}")
+                if time.time() - last_notify > 4 * 3600:
+                    notify(title, f"需要处理：{exc}。打开 Termux 运行 poll.py login", high=True)
+                    last_notify = time.time()
+                await asyncio.sleep(30 * 60)
+                continue
+            except Exception as exc:
+                print(f"[{local_now():%H:%M}] 本轮跳过（网络或临时故障）: {exc}")
+            await asyncio.sleep(interval)
+    finally:
+        if srv is not None:
+            srv.shutdown()
+            srv.server_close()
 
 
 def cmd_status() -> int:
@@ -1466,8 +1680,31 @@ def cmd_test_wake() -> int:
     return 0 if ok else 1
 
 
+def cmd_ping(argv: list[str]) -> int:
+    force = "--force" in argv
+    title = None
+    msg_parts = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--force":
+            i += 1
+        elif argv[i] == "--title" and i + 1 < len(argv):
+            title = argv[i + 1]
+            i += 2
+        else:
+            msg_parts.append(argv[i])
+            i += 1
+    msg = " ".join(msg_parts).strip()
+    if not msg:
+        print('用法: python poll.py ping "想说的话" [--title 标题] [--force]')
+        return 1
+    ok, res = send_wrist_ping(msg, title=title, force=force)
+    print(json.dumps(res, ensure_ascii=False))
+    return 0 if ok else 1
+
+
 def main() -> int:
-    valid = ("login", "once", "run", "status", "doctor", "test-wake")
+    valid = ("login", "once", "run", "status", "doctor", "test-wake", "ping")
     if len(sys.argv) < 2 or sys.argv[1] not in valid:
         print(__doc__)
         return 1
@@ -1480,6 +1717,8 @@ def main() -> int:
         return cmd_doctor()
     if cmd == "test-wake":
         return cmd_test_wake()
+    if cmd == "ping":
+        return cmd_ping(sys.argv[2:])
     return asyncio.run(cmd_once() if cmd == "once" else cmd_run())
 
 

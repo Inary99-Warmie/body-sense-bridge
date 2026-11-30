@@ -40,6 +40,19 @@
     "refresh_minutes": 60,
     "temp_drop_alert_c": 6.0
   },
+  "random_checkin": {
+    "enabled": false,
+    "daily_count": 2,
+    "window_start": "10:00",
+    "window_end": "22:00",
+    "min_gap_hours": 3
+  },
+  "notify_server": {
+    "enabled": false,
+    "host": "127.0.0.1",
+    "port": 18765,
+    "token": ""
+  },
   "events_enabled": {
     "wake_up": true,
     "nap_wake": true,

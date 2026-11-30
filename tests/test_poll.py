@@ -192,6 +192,81 @@ class PollUnitTest(unittest.TestCase):
                 (state_dir / "state.json").write_text(json.dumps({"updated_at": "2026-11-29T12:00:00+08:00"}), "utf-8")
                 self.assertEqual(poll.cmd_status(), 0)
 
+    def test_random_checkin_and_notify_server(self):
+        import httpx
+
+        cfg_rc = {
+            "user_name": "测试者",
+            "state_dir": "/tmp/bsb-test",
+            "quiet_hours": {"start": "23:00", "end": "07:30"},
+            "random_checkin": {"enabled": True, "daily_count": 2, "window_start": "10:00", "window_end": "22:00", "min_gap_hours": 3},
+        }
+        cursor = {}
+        day = datetime(2026, 12, 1, 10, 5, tzinfo=poll.TZ)
+        times = poll._ensure_daily_checkin_plan(cursor, "2026-12-01", cfg_rc["random_checkin"])
+        self.assertEqual(len(times), 2)
+        t0_h, t0_m = map(int, times[0].split(":"))
+        hit_now = datetime(2026, 12, 1, t0_h, t0_m, tzinfo=poll.TZ) + timedelta(minutes=5)
+        ev = poll.evaluate_random_checkin(hit_now, {}, cursor, cfg_rc)
+        self.assertIsNotNone(ev)
+        self.assertEqual(ev["reason"], "random_checkin")
+        # Same slot does not fire twice
+        self.assertIsNone(poll.evaluate_random_checkin(hit_now + timedelta(minutes=10), {}, cursor, cfg_rc))
+        prompt = poll.build_wake_prompt([ev], {}, cfg_rc)
+        self.assertIn("[SILENT]", prompt)
+
+        # Test notify_server HTTP auth + quiet hours guard + ping execution
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cfg_srv = {
+                "notify_title": "测试轻敲",
+                "state_dir": str(td_path / "shared"),
+                "quiet_hours": {"start": "23:00", "end": "07:30"},
+                "notify_server": {"enabled": True, "host": "127.0.0.1", "port": 0, "token": "secret123"},
+            }
+            cfg_p = td_path / "config.json"
+            cfg_p.write_text(json.dumps(cfg_srv), "utf-8")
+            notified = []
+            with patch.object(poll, "CONFIG_FILE", cfg_p), \
+                 patch.object(poll, "CURSOR_FILE", td_path / "cursor.json"), \
+                 patch.object(poll, "notify", side_effect=lambda t, m, high=False: notified.append((t, m, high))):
+                srv = poll.start_notify_server(cfg_srv)
+                self.assertIsNotNone(srv)
+                port = srv.server_address[1]
+                try:
+                    r_unauth = httpx.post(f"http://127.0.0.1:{port}/ping", json={"message": "hi"})
+                    self.assertEqual(r_unauth.status_code, 401)
+
+                    day_dt = datetime(2026, 12, 1, 14, 0, tzinfo=poll.TZ)
+                    with patch.object(poll, "local_now", return_value=day_dt):
+                        r_ok = httpx.post(
+                            f"http://127.0.0.1:{port}/ping",
+                            headers={"X-Bridge-Token": "secret123"},
+                            json={"message": "突然想你啦"},
+                        )
+                    self.assertEqual(r_ok.status_code, 200)
+                    self.assertTrue(r_ok.json()["ok"])
+                    self.assertEqual(len(notified), 1)
+                    self.assertEqual(notified[0][1], "突然想你啦")
+
+                    night_dt = datetime(2026, 12, 1, 2, 0, tzinfo=poll.TZ)
+                    with patch.object(poll, "local_now", return_value=night_dt):
+                        r_def = httpx.post(
+                            f"http://127.0.0.1:{port}/ping",
+                            headers={"Authorization": "Bearer secret123"},
+                            json={"message": "半夜消息"},
+                        )
+                        self.assertTrue(r_def.json().get("deferred"))
+                        r_force = httpx.post(
+                            f"http://127.0.0.1:{port}/ping",
+                            headers={"Authorization": "Bearer secret123"},
+                            json={"message": "紧急", "force": True},
+                        )
+                        self.assertTrue(r_force.json().get("ok"))
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
