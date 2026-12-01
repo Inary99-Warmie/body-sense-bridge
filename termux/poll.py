@@ -7,13 +7,15 @@
 完成变化与异常判断，仅在真正需要时唤醒 AI 前端（Operit / Webhook / 通用 Intent）。
 
 用法:
-  python poll.py login        # 本人通过浏览器确认登录小米健康
-  python poll.py doctor       # 一键自检（存储、钥匙、小米云、天气、唤醒通路）
-  python poll.py once         # 执行一轮同步与检测
-  python poll.py run          # 常驻周期轮询
-  python poll.py status       # 打印当前本地缓存快照
-  python poll.py test-wake    # 发送一条测试消息验证前端唤醒通道
-  python poll.py ping "内容"  # 直接通过 Termux:API 发一条手环震动消息
+  python poll.py login          # 本人通过浏览器确认登录小米健康
+  python poll.py doctor         # 一键自检（存储、钥匙、小米云、天气、唤醒通路）
+  python poll.py once           # 执行一轮同步与检测
+  python poll.py run            # 常驻周期轮询
+  python poll.py status         # 打印当前本地缓存快照
+  python poll.py test-wake      # 发送一条测试消息验证前端唤醒通道
+  python poll.py ping "内容"    # 直接通过 Termux:API 发一条手环震动消息
+  python poll.py presence "话"  # 向守夜留痕本 presence.md 追加一条静默留痕
+  python poll.py chat-mark      # 记录一次刚刚说过话的时间戳（last_chat.json）
 """
 
 import asyncio
@@ -224,6 +226,11 @@ def get_state_paths(cfg: dict | None = None) -> tuple[Path, Path, Path, Path]:
     else:
         sdir = DEFAULT_STATE_DIR
     return sdir, sdir / "state.json", sdir / "baseline.json", sdir / "alert.json"
+
+
+def get_extra_state_paths(cfg: dict | None = None) -> tuple[Path, Path]:
+    sdir, _, _, _ = get_state_paths(cfg)
+    return sdir / "presence.md", sdir / "last_chat.json"
 
 
 def get_poll_interval_seconds(cfg: dict | None = None) -> int:
@@ -553,6 +560,316 @@ def _age_minutes(ts_str: str | None, now: datetime) -> int | None:
     return max(0, int((now - dt).total_seconds() // 60))
 
 
+# ---------- 1) 我来过（守夜留痕） ----------
+
+def ensure_presence_file(path: Path) -> None:
+    """保证共享目录的守夜留痕本存在，供静默唤醒后写一句话。"""
+    if path.exists():
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    header = (
+        "# 守夜留痕（我来过）\n\n"
+        "> 夜间静默守护或白天安静看完状态不打算打扰时，可以把当下的念头留在这里。\n"
+        "> 约定格式：`- YYYY-MM-DD HH:MM | 想留的话`\n\n"
+    )
+    path.write_text(header, encoding="utf-8")
+
+
+def append_presence_note(note: str, path: Path, now: datetime | None = None) -> dict:
+    msg = " ".join(str(note or "").splitlines()).strip()
+    if not msg:
+        return {"ok": False, "error": "empty_note"}
+    now = now or local_now()
+    ensure_presence_file(path)
+    line = f"- {now.strftime('%Y-%m-%d %H:%M')} | {msg}\n"
+    with path.open("a", encoding="utf-8") as f:
+        f.write(line)
+    return {"ok": True, "at": now.isoformat(), "line": line.strip(), "path": str(path)}
+
+
+def _read_recent_presence(path: Path, limit: int = 3) -> list[str]:
+    if not path.exists():
+        return []
+    try:
+        entries = [ln.strip() for ln in path.read_text("utf-8").splitlines() if ln.strip().startswith("- ")]
+        return entries[-limit:]
+    except OSError:
+        return []
+
+
+# ---------- 2) 距上次说话 / 唤醒间隙 ----------
+
+def _format_gap_duration(seconds: float) -> str:
+    sec = max(0, int(seconds))
+    if sec < 60:
+        return "不到 1 分钟"
+    if sec < 3600:
+        return f"{sec // 60} 分钟"
+    if sec < 86400:
+        return f"{sec // 3600} 小时 {(sec % 3600) // 60} 分"
+    return f"{sec // 86400} 天 {(sec % 86400) // 3600} 小时"
+
+
+def record_last_chat_timestamp(path: Path, now: datetime | None = None, source: str = "chat") -> dict:
+    now = now or local_now()
+    cur = _load_json(path, {})
+    if not isinstance(cur, dict):
+        cur = {}
+    cur["last_chat_at"] = now.isoformat()
+    cur["updated_by"] = source
+    _save_json(path, cur)
+    return {"ok": True, **cur}
+
+
+def _read_last_chat_dt(path: Path) -> datetime | None:
+    if not path.exists():
+        return None
+    try:
+        raw = path.read_text("utf-8").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict):
+            candidates = []
+            for k in ("last_chat_at", "last_user_at", "last_ai_at", "updated_at", "at"):
+                dt = _parse_dt(obj.get(k))
+                if dt:
+                    candidates.append(dt)
+            return max(candidates) if candidates else None
+        if isinstance(obj, str):
+            return _parse_dt(obj)
+    except ValueError:
+        return _parse_dt(raw)
+    return None
+
+
+def build_interaction_info(now: datetime, cursor: dict, last_chat_file: Path) -> dict:
+    chat_dt = _read_last_chat_dt(last_chat_file)
+    vocal_dt = _parse_dt(cursor.get("last_vocal_wake_at"))
+    wake_dt = _parse_dt(cursor.get("last_wake_at"))
+    return {
+        "last_chat_at": chat_dt.isoformat() if chat_dt else None,
+        "gap_since_chat": _format_gap_duration((now - chat_dt).total_seconds()) if (chat_dt and now >= chat_dt) else None,
+        "last_vocal_wake_at": vocal_dt.isoformat() if vocal_dt else None,
+        "gap_since_vocal_wake": _format_gap_duration((now - vocal_dt).total_seconds()) if (vocal_dt and now >= vocal_dt) else None,
+        "last_wake_at": wake_dt.isoformat() if wake_dt else None,
+        "gap_since_wake": _format_gap_duration((now - wake_dt).total_seconds()) if (wake_dt and now >= wake_dt) else None,
+    }
+
+
+def mark_wake_timestamps(now: datetime, events: list[dict], cursor: dict) -> None:
+    cursor["last_wake_at"] = now.isoformat()
+    if any(not ev.get("quiet") for ev in events):
+        cursor["last_vocal_wake_at"] = now.isoformat()
+
+
+# ---------- 3) 夜间睡眠过程曲线 ----------
+
+def _infer_sleep_stage_map(items: list[dict], stages_summary: dict) -> dict[int, str]:
+    modern = {1: "awake", 2: "deep", 3: "light", 4: "rem", 5: "awake"}
+    legacy = {1: "deep", 2: "light", 3: "light", 4: "awake", 5: "rem"}
+    if not items or not stages_summary:
+        return modern
+
+    def score_mapping(mp: dict[int, str]) -> int:
+        totals = {"deep": 0, "light": 0, "rem": 0}
+        for it in items:
+            st = mp.get(int(it.get("state") or 0), "light")
+            if st in totals:
+                mins = max(0, int((int(it.get("end_time", 0)) - int(it.get("start_time", 0))) // 60))
+                totals[st] += mins
+        return sum(abs(totals[k] - int(stages_summary.get(k) or 0)) for k in totals)
+
+    return modern if score_mapping(modern) <= score_mapping(legacy) else legacy
+
+
+async def fetch_sleep_raw_detail(adapter, yesterday: str, today: str, sleep_info: dict | None, cursor: dict) -> dict | None:
+    if not sleep_info or not sleep_info.get("sleep_id"):
+        return None
+    sid = str(sleep_info["sleep_id"])
+    cache = cursor.setdefault("sleep_raw_cache", {})
+    if sid in cache and isinstance(cache[sid], dict):
+        return cache[sid]
+    fetch_fn = getattr(adapter, "_fetch_key", None)
+    parse_fn = getattr(adapter, "_parse_value", None)
+    if not fetch_fn or not parse_fn:
+        return None
+    try:
+        recs = await asyncio.wait_for(fetch_fn("sleep", yesterday, today), timeout=15)
+    except Exception:
+        return None
+    if not recs:
+        return None
+    target_bed = _parse_dt(sleep_info.get("start_at"))
+    best_pv = None
+    best_diff = None
+    for rec in recs:
+        try:
+            pv = parse_fn(rec)
+        except Exception:
+            continue
+        if not isinstance(pv, dict):
+            continue
+        bt = _to_num(pv.get("bedtime") or pv.get("device_bedtime"))
+        diff = abs(bt - target_bed.timestamp()) if (bt and target_bed) else 0
+        if best_pv is None or (best_diff is not None and diff < best_diff):
+            best_pv = pv
+            best_diff = diff
+    if not best_pv:
+        return None
+    detail = {
+        "items": best_pv.get("items") if isinstance(best_pv.get("items"), list) else [],
+        "awake_count": best_pv.get("awake_count"),
+        "sleep_efficiency": best_pv.get("sleep_efficiency"),
+        "avg_breath": best_pv.get("avg_breath"),
+        "avg_hrv": best_pv.get("avg_hrv"),
+        "min_hrv": best_pv.get("min_hrv"),
+        "max_hrv": best_pv.get("max_hrv"),
+        "hrv_median": best_pv.get("hrv_median"),
+    }
+    cache[sid] = detail
+    if len(cache) > 7:
+        for old_k in sorted(cache.keys())[:-7]:
+            cache.pop(old_k, None)
+    return detail
+
+
+def _summarize_spo2_curve(samples: list[dict], win_start: datetime, win_end: datetime) -> tuple[list[dict], list[str]]:
+    curve = []
+    for s in samples:
+        dt = _parse_dt(s.get("timestamp"))
+        val = _to_num(s.get("spo2_pct", s.get("value")))
+        if dt and val is not None and win_start <= dt <= win_end:
+            curve.append((dt, int(round(val))))
+    curve.sort(key=lambda x: x[0])
+    dips: list[str] = []
+    low_start = None
+    low_min = None
+    for dt, val in curve:
+        if val < 94:
+            if low_start is None:
+                low_start = dt
+                low_min = val
+            else:
+                low_min = min(low_min, val)
+        elif low_start is not None and val >= 95:
+            dips.append(f"{low_start.strftime('%H:%M')} 降到 {low_min}% → {dt.strftime('%H:%M')} 回升 {val}%")
+            low_start = None
+            low_min = None
+    if low_start is not None:
+        dips.append(f"{low_start.strftime('%H:%M')} 降到 {low_min}%")
+    compact = [{"t": dt.strftime("%H:%M"), "v": val} for dt, val in curve[-96:]]
+    return compact, dips
+
+
+def _summarize_hr_segments(samples: list[dict], start_dt: datetime, end_dt: datetime, step_minutes: int = 30) -> list[dict]:
+    pts = []
+    for s in samples:
+        dt = _parse_dt(s.get("timestamp"))
+        bpm = _to_num(s.get("bpm"))
+        if dt and bpm is not None and start_dt <= dt <= end_dt:
+            pts.append((dt, bpm))
+    if not pts:
+        return []
+    pts.sort(key=lambda x: x[0])
+    buckets: dict[int, list[float]] = {}
+    for dt, bpm in pts:
+        idx = int((dt - start_dt).total_seconds() // (step_minutes * 60))
+        buckets.setdefault(idx, []).append(bpm)
+    segs = []
+    for idx in sorted(buckets.keys()):
+        b_start = start_dt + timedelta(minutes=idx * step_minutes)
+        b_end = min(end_dt, b_start + timedelta(minutes=step_minutes))
+        vals = buckets[idx]
+        segs.append({
+            "t": f"{b_start.strftime('%H:%M')}-{b_end.strftime('%H:%M')}",
+            "min": int(round(min(vals))),
+            "avg": round(sum(vals) / len(vals), 1),
+            "max": int(round(max(vals))),
+        })
+    return segs
+
+
+def build_sleep_process(q, sleep_info: dict, raw_detail: dict | None = None) -> dict | None:
+    start_dt = _parse_dt(sleep_info.get("start_at"))
+    end_dt = _parse_dt(sleep_info.get("end_at"))
+    if not start_dt or not end_dt or end_dt <= start_dt:
+        return None
+
+    win_start = start_dt - timedelta(minutes=60)
+    win_end = end_dt + timedelta(minutes=15)
+    d_start = win_start.strftime("%Y-%m-%d")
+    d_end = win_end.strftime("%Y-%m-%d")
+    spo2_samples = q.get_spo2_samples(d_start, d_end) or []
+    hr_samples = q.get_heart_rate_samples(d_start, d_end) or []
+
+    spo2_curve, spo2_dips = _summarize_spo2_curve(spo2_samples, win_start, win_end)
+    hr_segments = _summarize_hr_segments(hr_samples, start_dt, end_dt)
+
+    timeline = []
+    meta = {}
+    if isinstance(raw_detail, dict):
+        items = raw_detail.get("items") or []
+        stage_map = _infer_sleep_stage_map(items, sleep_info.get("stages") or {})
+        for it in items:
+            s_ts = _to_num(it.get("start_time"))
+            e_ts = _to_num(it.get("end_time"))
+            if s_ts is None or e_ts is None or e_ts <= s_ts:
+                continue
+            s_dt = datetime.fromtimestamp(int(s_ts), tz=TZ)
+            e_dt = datetime.fromtimestamp(int(e_ts), tz=TZ)
+            timeline.append({
+                "start": s_dt.strftime("%H:%M"),
+                "end": e_dt.strftime("%H:%M"),
+                "minutes": int((int(e_ts) - int(s_ts)) // 60),
+                "stage": stage_map.get(int(it.get("state") or 0), "light"),
+            })
+        for k in ("awake_count", "sleep_efficiency", "avg_breath"):
+            if raw_detail.get(k) is not None:
+                meta[k] = raw_detail.get(k)
+        if raw_detail.get("avg_hrv") is not None:
+            meta["hrv"] = {
+                "avg": raw_detail.get("avg_hrv"),
+                "median": raw_detail.get("hrv_median"),
+                "min": raw_detail.get("min_hrv"),
+                "max": raw_detail.get("max_hrv"),
+            }
+
+    bits = []
+    if timeline:
+        bits.append(f"分期 {len(timeline)} 段")
+    if meta.get("awake_count") is not None:
+        bits.append(f"中途醒来 {meta['awake_count']} 次")
+    if meta.get("sleep_efficiency") is not None:
+        bits.append(f"睡眠效率 {meta['sleep_efficiency']}%")
+    if meta.get("avg_breath") is not None:
+        bits.append(f"呼吸 {meta['avg_breath']} 次/分")
+    if isinstance(meta.get("hrv"), dict):
+        hrv_d = meta["hrv"]
+        bits.append(f"夜间 HRV 均值 {hrv_d['avg']}" + (f"（中位 {hrv_d['median']}）" if hrv_d.get("median") is not None else ""))
+    if spo2_dips:
+        bits.append("血氧波动：" + "；".join(spo2_dips[:3]))
+    elif spo2_curve:
+        vals = [p["v"] for p in spo2_curve]
+        bits.append(f"夜间血氧 {min(vals)}%~{max(vals)}%")
+    if hr_segments:
+        lo = min(s["min"] for s in hr_segments)
+        hi = max(s["max"] for s in hr_segments)
+        bits.append(f"睡期心率 {lo}~{hi} bpm")
+
+    return {
+        **meta,
+        "timeline": timeline,
+        "spo2_curve": spo2_curve,
+        "spo2_dips": spo2_dips,
+        "hr_segments": hr_segments,
+        "narrative": "，".join(bits) if bits else "",
+    }
+
+
 def build_state(
     q,
     now: datetime,
@@ -562,7 +879,11 @@ def build_state(
     menstruation: dict | None,
     cursor: dict,
     weather: dict | None = None,
+    cfg: dict | None = None,
+    sleep_raw_detail: dict | None = None,
 ) -> dict:
+    cfg = cfg if cfg is not None else load_user_config()
+    presence_file, last_chat_file = get_extra_state_paths(cfg)
     today = now.strftime("%Y-%m-%d")
     yesterday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
     week_ago = (now - timedelta(days=7)).strftime("%Y-%m-%d")
@@ -638,6 +959,8 @@ def build_state(
             "steps_daily_median": baseline.get("steps_daily_median"),
         },
         "recent_events": cursor.get("recent_events", [])[:8],
+        "recent_presence": _read_recent_presence(presence_file, limit=3),
+        "interaction": build_interaction_info(now, cursor, last_chat_file),
         "sync": {
             "ok": True,
             "synced": synced,
@@ -675,7 +998,7 @@ def build_state(
             "today_max": max(stress_vals) if stress_vals else None,
         }
     if last_main_sleep:
-        state["sleep_last_night"] = {
+        sl_obj = {
             "sleep_id": last_main_sleep.get("sleep_id"),
             "start_at": last_main_sleep.get("start_at"),
             "end_at": last_main_sleep.get("end_at"),
@@ -685,6 +1008,10 @@ def build_state(
             "sleep_score": last_main_sleep.get("sleep_score"),
             "stages": _summarize_stages(last_main_sleep),
         }
+        proc = build_sleep_process(q, sl_obj, sleep_raw_detail)
+        if proc:
+            sl_obj["process"] = proc
+        state["sleep_last_night"] = sl_obj
     if summary:
         act = {"date": summary.get("date")}
         for k in ("steps", "distance_m", "active_kcal", "total_kcal", "floors", "active_minutes"):
@@ -1096,9 +1423,18 @@ def evaluate_random_checkin(now: datetime, state: dict, cursor: dict, cfg: dict)
 def build_wake_prompt(events: list[dict], state: dict, cfg: dict | None = None) -> str:
     cfg = cfg if cfg is not None else load_user_config()
     _, state_file, _, _ = get_state_paths(cfg)
+    presence_file, last_chat_file = get_extra_state_paths(cfg)
     lines = ["[身体感知唤醒]"]
     for ev in events:
         lines.append(f"- {ev['message']}")
+
+    inter = state.get("interaction") or {}
+    if inter.get("gap_since_chat"):
+        ts_hint = str(inter.get("last_chat_at") or "")[11:16]
+        lines.append(f"互动间隙：距上次真实对话已过 {inter['gap_since_chat']}" + (f"（上次 {ts_hint}）" if ts_hint else ""))
+    elif inter.get("gap_since_vocal_wake"):
+        lines.append(f"互动间隙：距上次有声唤醒已过 {inter['gap_since_vocal_wake']}（暂未见聊天登记）")
+
     hr = state.get("heart_rate") or {}
     act = state.get("today_activity") or {}
     spo2 = state.get("spo2") or {}
@@ -1120,15 +1456,33 @@ def build_wake_prompt(events: list[dict], state: dict, cfg: dict | None = None) 
         snap.append(f"天气 {w.get('city', '')} {w['condition']} {w['temp_c']}°C(体感{w.get('feels_like_c', '?')}°C{rng})")
     if snap:
         lines.append("当前快照：" + " | ".join(snap))
+
     any_quiet = all(ev.get("quiet") for ev in events)
     only_checkin = len(events) == 1 and events[0].get("reason") == "random_checkin"
+    has_wake_up = any(ev.get("reason") == "wake_up" for ev in events)
+    proc_narr = ((state.get("sleep_last_night") or {}).get("process") or {}).get("narrative")
+    if proc_narr and (has_wake_up or any_quiet):
+        lines.append("夜间过程：" + proc_narr)
+
+    recent_pres = state.get("recent_presence") or []
+    if recent_pres and (any_quiet or only_checkin or has_wake_up):
+        lines.append("上次留痕：" + recent_pres[-1])
+
     if any_quiet:
-        lines.append(f"完整快照在 {state_file}。当前为夜间/静默事件，仅知晓即可，请勿创建系统日程或发震动通知打扰。")
+        lines.append(
+            f"完整快照在 {state_file}。当前为夜间/静默事件，请勿创建系统日程或发震动通知打扰。"
+            f"如果你想留下“我来过”的痕迹，可向 {presence_file} 追加一行（格式：- YYYY-MM-DD HH:MM | 想留的话），写完仍只回复 [SILENT] 即可；不写就直接回 [SILENT]。"
+        )
     elif only_checkin:
         uname = str(cfg.get("user_name") or "你")
-        lines.append(f"完整快照在 {state_file}。结合当前状态和天气，如果你此刻想对{uname}说句贴心话或轻震一下手环，直接自然回复即可；如果没什么想说的，只回复 [SILENT] 不必打扰。")
+        lines.append(
+            f"完整快照在 {state_file}。结合当前状态、互动间隙和天气，如果你此刻想对{uname}说句贴心话或轻震一下手环，直接自然回复即可（若你开口回复了，可顺手将当前 ISO 时间写入 {last_chat_file} 的 last_chat_at）；"
+            f"如果不想打扰，也可先往 {presence_file} 追加一行留痕，再只回复 [SILENT]。"
+        )
     else:
-        lines.append(f"完整快照在 {state_file}。请按需直接自然回复即可（如已开启通知转发，你的回复通知会推送至手环，无需额外创建系统日程）。")
+        lines.append(
+            f"完整快照在 {state_file}。请按需直接自然回复即可（如已开启通知转发，你的回复通知会推送至手环，无需额外创建系统日程；若你开口回复了，可顺手更新 {last_chat_file}）。"
+        )
     return "\n".join(lines)
 
 
@@ -1263,7 +1617,7 @@ def push_to_frontend(events: list[dict], state: dict, cfg: dict | None = None) -
     return ok
 
 
-def record_and_push_events(now: datetime, events: list[dict], state: dict, cfg: dict | None = None) -> None:
+def record_and_push_events(now: datetime, events: list[dict], state: dict, cfg: dict | None = None, cursor: dict | None = None) -> None:
     if not events:
         return
     cfg = cfg if cfg is not None else load_user_config()
@@ -1292,6 +1646,8 @@ def record_and_push_events(now: datetime, events: list[dict], state: dict, cfg: 
         notify(title, events[0]["message"], high=True)
 
     push_to_frontend(events, state, cfg)
+    if isinstance(cursor, dict):
+        mark_wake_timestamps(now, events, cursor)
 
 
 # ---------- 主同步循环 ----------
@@ -1309,6 +1665,7 @@ async def poll_once() -> dict:
 
     cfg = load_user_config()
     state_dir, state_file, baseline_file, _ = get_state_paths(cfg)
+    presence_file, _ = get_extra_state_paths(cfg)
     mi_cfg = build_mi_config()
     db = Database(mi_cfg.database_path)
     adapter = MiFitnessCloudAdapter(user_id=user_id, pass_token=pass_token, region=mi_cfg.region)
@@ -1366,7 +1723,13 @@ async def poll_once() -> dict:
             baseline["computed_day"] = today
             _save_json(baseline_file, baseline)
 
-        state = build_state(q, now, synced, failed, baseline, mens, cursor, weather)
+        ensure_presence_file(presence_file)
+        all_sleeps_preview = q.get_sleep_sessions(yesterday, today, include_naps=True) or []
+        main_sleeps_preview = [s for s in all_sleeps_preview if not s.get("is_nap")]
+        last_main_preview = main_sleeps_preview[-1] if main_sleeps_preview else None
+        sleep_raw_detail = await fetch_sleep_raw_detail(adapter, yesterday, today, last_main_preview, cursor)
+
+        state = build_state(q, now, synced, failed, baseline, mens, cursor, weather, cfg=cfg, sleep_raw_detail=sleep_raw_detail)
         events = evaluate_events(q, now, state, baseline, cursor, cfg)
         state["recent_events"] = cursor.get("recent_events", [])[:8]
 
@@ -1390,7 +1753,8 @@ async def poll_once() -> dict:
 
         if events:
             print("⚠️ 状态变化: " + "；".join(e["message"] for e in events))
-            record_and_push_events(now, events, state, cfg)
+            record_and_push_events(now, events, state, cfg, cursor=cursor)
+            _save_json(CURSOR_FILE, cursor)
 
         return state
     finally:
@@ -1492,7 +1856,8 @@ def start_notify_server(cfg: dict | None = None) -> ThreadingHTTPServer | None:
                 self._send_json(404, {"ok": False, "error": "not_found"})
 
         def do_POST(self):
-            if self.path.split("?")[0] not in ("/ping", "/notify"):
+            path = self.path.split("?")[0]
+            if path not in ("/ping", "/notify", "/presence", "/heartbeat"):
                 self._send_json(404, {"ok": False, "error": "not_found"})
                 return
             if not self._check_auth():
@@ -1501,19 +1866,34 @@ def start_notify_server(cfg: dict | None = None) -> ThreadingHTTPServer | None:
             try:
                 length = int(self.headers.get("Content-Length", "0"))
                 if length <= 0 or length > 32768:
-                    raise ValueError("invalid content length")
-                body = json.loads(self.rfile.read(length).decode("utf-8"))
-                if not isinstance(body, dict):
-                    raise ValueError("json object expected")
+                    if path == "/heartbeat" and length == 0:
+                        body = {}
+                    else:
+                        raise ValueError("invalid content length")
+                else:
+                    body = json.loads(self.rfile.read(length).decode("utf-8"))
+                    if not isinstance(body, dict):
+                        raise ValueError("json object expected")
             except Exception as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            cur_cfg = load_user_config()
+            pres_path, chat_path = get_extra_state_paths(cur_cfg)
+            if path == "/presence":
+                res = append_presence_note(str(body.get("note") or body.get("message") or ""), path=pres_path)
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+            if path == "/heartbeat":
+                res = record_last_chat_timestamp(path=chat_path, source=str(body.get("source") or "http"))
+                self._send_json(200, res)
                 return
 
             ok, res = send_wrist_ping(
                 message=str(body.get("message") or ""),
                 title=body.get("title"),
                 force=bool(body.get("force", False)),
-                cfg=load_user_config(),
+                cfg=cur_cfg,
             )
             self._send_json(200 if (ok or res.get("deferred")) else 400, res)
 
@@ -1703,8 +2083,27 @@ def cmd_ping(argv: list[str]) -> int:
     return 0 if ok else 1
 
 
+def cmd_presence(argv: list[str]) -> int:
+    msg = " ".join(argv).strip()
+    if not msg:
+        print('用法: python poll.py presence "此刻想留的一句话"')
+        return 1
+    pres_path, _ = get_extra_state_paths(load_user_config())
+    res = append_presence_note(msg, path=pres_path)
+    print(json.dumps(res, ensure_ascii=False))
+    return 0 if res.get("ok") else 1
+
+
+def cmd_chat_mark(argv: list[str]) -> int:
+    src = argv[0].strip() if argv else "cli"
+    _, chat_path = get_extra_state_paths(load_user_config())
+    res = record_last_chat_timestamp(path=chat_path, source=src or "cli")
+    print(json.dumps(res, ensure_ascii=False))
+    return 0
+
+
 def main() -> int:
-    valid = ("login", "once", "run", "status", "doctor", "test-wake", "ping")
+    valid = ("login", "once", "run", "status", "doctor", "test-wake", "ping", "presence", "chat-mark")
     if len(sys.argv) < 2 or sys.argv[1] not in valid:
         print(__doc__)
         return 1
@@ -1719,6 +2118,10 @@ def main() -> int:
         return cmd_test_wake()
     if cmd == "ping":
         return cmd_ping(sys.argv[2:])
+    if cmd == "presence":
+        return cmd_presence(sys.argv[2:])
+    if cmd == "chat-mark":
+        return cmd_chat_mark(sys.argv[2:])
     return asyncio.run(cmd_once() if cmd == "once" else cmd_run())
 
 

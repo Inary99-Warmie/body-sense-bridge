@@ -267,6 +267,111 @@ class PollUnitTest(unittest.TestCase):
                     srv.shutdown()
                     srv.server_close()
 
+    def test_presence_interaction_gap_and_sleep_process(self):
+        import httpx
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            shared_dir = td_path / "shared"
+            cfg = {
+                "state_dir": str(shared_dir),
+                "wake_mode": "file_only",
+                "notify_server": {"enabled": True, "host": "127.0.0.1", "port": 0, "token": "tok9"},
+            }
+            cfg_p = td_path / "config.json"
+            cfg_p.write_text(json.dumps(cfg), "utf-8")
+
+            # 1. Presence file + recent_presence
+            pres_path, chat_path = poll.get_extra_state_paths(cfg)
+            poll.ensure_presence_file(pres_path)
+            self.assertTrue(pres_path.exists())
+            t_night = datetime(2026, 12, 1, 3, 20, tzinfo=poll.TZ)
+            poll.append_presence_note("凌晨三点看了一眼，血氧91又爬回96了", path=pres_path, now=t_night)
+            self.assertEqual(len(poll._read_recent_presence(pres_path)), 1)
+
+            # 2. Sleep process curve (timeline, stage code inference, spo2 dips, hr segments)
+            now_wake = datetime(2026, 12, 1, 9, 45, tzinfo=poll.TZ)
+            fake_q = MockQueryService(now_wake)
+            fake_q.hrs = [
+                {"timestamp": "2026-12-01T05:15:00+08:00", "bpm": 46, "sample_type": "passive"},
+                {"timestamp": "2026-12-01T05:25:00+08:00", "bpm": 70, "sample_type": "passive"},
+                {"timestamp": "2026-12-01T06:00:00+08:00", "bpm": 52, "sample_type": "passive"},
+            ]
+            fake_q.spo2s = [
+                {"timestamp": "2026-12-01T04:21:00+08:00", "spo2_pct": 95},
+                {"timestamp": "2026-12-01T04:30:00+08:00", "spo2_pct": 91},
+                {"timestamp": "2026-12-01T04:40:00+08:00", "spo2_pct": 95},
+            ]
+            fake_q.sleeps = [
+                {
+                    "sleep_id": "s_proc_1",
+                    "is_nap": False,
+                    "start_at": "2026-12-01T05:13:00+08:00",
+                    "end_at": "2026-12-01T06:53:00+08:00",
+                    "duration_minutes": 100,
+                    "time_asleep_minutes": 100,
+                    "time_awake_minutes": 0,
+                    "sleep_score": 68,
+                    "stages": [{"stage": "deep", "minutes": 30}, {"stage": "light", "minutes": 50}, {"stage": "rem", "minutes": 20}],
+                }
+            ]
+            base_ts = int(datetime(2026, 12, 1, 5, 13, tzinfo=poll.TZ).timestamp())
+            raw_detail = {
+                "items": [
+                    {"start_time": base_ts, "end_time": base_ts + 50 * 60, "state": 3},
+                    {"start_time": base_ts + 50 * 60, "end_time": base_ts + 80 * 60, "state": 2},
+                    {"start_time": base_ts + 80 * 60, "end_time": base_ts + 100 * 60, "state": 4},
+                ],
+                "awake_count": 1,
+                "sleep_efficiency": 96,
+                "avg_breath": 14,
+                "avg_hrv": 74,
+                "hrv_median": 72,
+                "min_hrv": 53,
+                "max_hrv": 103,
+            }
+            cursor = {"last_vocal_wake_at": (now_wake - timedelta(hours=3, minutes=15)).isoformat()}
+            poll.record_last_chat_timestamp(path=chat_path, now=now_wake - timedelta(hours=13, minutes=8))
+            st = poll.build_state(fake_q, now_wake, ["sleep"], [], {}, None, cursor, cfg=cfg, sleep_raw_detail=raw_detail)
+
+            proc = st["sleep_last_night"]["process"]
+            self.assertEqual([x["stage"] for x in proc["timeline"]], ["light", "deep", "rem"])
+            self.assertEqual(proc["awake_count"], 1)
+            self.assertEqual(proc["hrv"]["avg"], 74)
+            self.assertTrue(any("04:30 降到 91%" in d and "04:40 回升 95%" in d for d in proc["spo2_dips"]))
+            self.assertGreaterEqual(len(proc["hr_segments"]), 1)
+            self.assertIn("夜间 HRV 均值 74", proc["narrative"])
+
+            # 3. Wake prompt checks interaction gap, sleep curve narrative, and presence prompt
+            prompt_wake = poll.build_wake_prompt([{"reason": "wake_up", "quiet": False, "message": "醒啦"}], st, cfg)
+            self.assertIn("距上次真实对话已过 13 小时 8 分", prompt_wake)
+            self.assertIn("夜间过程：", prompt_wake)
+            self.assertIn("上次留痕：", prompt_wake)
+
+            prompt_quiet = poll.build_wake_prompt([{"reason": "sleep_onset", "quiet": True, "message": "睡着了"}], st, cfg)
+            self.assertIn("presence.md", prompt_quiet)
+            self.assertIn("[SILENT]", prompt_quiet)
+
+            # mark_wake_timestamps updates cursor after push
+            with patch.object(poll, "CONFIG_FILE", cfg_p):
+                poll.record_and_push_events(now_wake, [{"reason": "wake_up", "quiet": False, "message": "醒啦"}], st, cfg, cursor=cursor)
+            self.assertEqual(cursor["last_vocal_wake_at"], now_wake.isoformat())
+
+            # 4. /presence and /heartbeat HTTP endpoints
+            with patch.object(poll, "CONFIG_FILE", cfg_p):
+                srv = poll.start_notify_server(cfg)
+                port = srv.server_address[1]
+                try:
+                    rp = httpx.post(f"http://127.0.0.1:{port}/presence", headers={"X-Bridge-Token": "tok9"}, json={"note": "HTTP 留痕一句"})
+                    self.assertEqual(rp.status_code, 200)
+                    self.assertTrue(rp.json()["ok"])
+                    rh = httpx.post(f"http://127.0.0.1:{port}/heartbeat", headers={"X-Bridge-Token": "tok9"}, json={"source": "test"})
+                    self.assertEqual(rh.status_code, 200)
+                    self.assertTrue(rh.json()["ok"])
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

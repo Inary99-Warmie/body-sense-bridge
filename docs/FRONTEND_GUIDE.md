@@ -135,6 +135,7 @@
   ```
   （请求头带 `X-Bridge-Token: 你的口令`），手环便会震动亮屏弹出这句话。
 - 本机脚本或支持命令行工具的前端也可直接执行：`python poll.py ping "想说的话"`。
+- 同端口还提供静默记录端点：`POST /presence`（写入 `presence.md` 不震动）和 `POST /heartbeat`（更新 `last_chat.json` 对话时间），同样使用 `X-Bridge-Token` 鉴权；命令行对应 `python poll.py presence "..."` 与 `python poll.py chat-mark`。
 - **睡眠防吵保护**：处于 `quiet_hours` 或已推演出夜间入睡且尚未醒来时，普通请求会自动返回 `{"deferred": true}` 温柔拦截，防止半夜震醒（传 `"force": true` 可例外穿透）。
 - **安全护栏**：绑定非 `127.0.0.1` 地址时必须设置 `token`，否则脚本会自动强制退回本机监听。
 
@@ -153,6 +154,10 @@
 ```
 每天会在白天窗口内随机生成几个飘忽时点，温和触发一次带 `[SILENT]` 退出选项的自由唤醒——AI 觉得有话想说时可以直接回复震动你手环，不想打扰时回 `[SILENT]` 即可，既有人味又极省 Token。
 
+### ③ “我来过”守夜留痕（`presence.md`）与互动间隙感知
+- **守夜留痕**：状态目录会自动维护 `presence.md`。夜间静默事件和白天随机窗口唤醒时，提示词都会明确告诉 AI：若决定不打扰只回 `[SILENT]`，可先向 `presence.md` 追加一句带时间戳的短句（`- YYYY-MM-DD HH:MM | ...`），次日你随时可翻看，AI 下次唤醒也能读到 `recent_presence`。
+- **互动间隙**：脚本自动记录每次有声唤醒时间，并优先读取状态目录下的 `last_chat.json`（AI 或前端真开口聊天时可写入 `{"last_chat_at": "..."}`）。唤醒消息会带上“距上次真实对话 / 有声唤醒已过 X 小时 Y 分”。
+
 ---
 
 ## `state.json` 字段速览（Schema v2）
@@ -161,7 +166,7 @@
 - `heart_rate`：`bpm`, `timestamp`, `age_minutes`, `sample_type`, `resting_bpm_today`, `today_min`, `today_max`, `today_avg`
 - `spo2`：`value`, `timestamp`, `age_minutes`, `today_min`, `today_max`
 - `stress`：`value`, `level`, `timestamp`, `age_minutes`, `today_avg`, `today_max`
-- `sleep_last_night`：`sleep_id`, `start_at`, `end_at`, `duration_minutes`, `time_asleep_minutes`, `sleep_score`, `stages` (`deep`, `light`, `rem`)
+- `sleep_last_night`：`sleep_id`, `start_at`, `end_at`, `duration_minutes`, `time_asleep_minutes`, `sleep_score`, `stages` (`deep`, `light`, `rem`), 以及 `process`（逐段分期时间轴 `timeline`、`awake_count`、`sleep_efficiency`、`avg_breath`、`hrv`、`spo2_curve`、`spo2_dips`、`hr_segments` 与文字摘要 `narrative`）
 - `naps_today`：今日小睡列表
 - `today_activity`：`steps`, `distance_m`, `active_kcal`, `total_kcal`, `floors`, `active_minutes`
 - `workouts_today`：今日锻炼详情列表
@@ -170,4 +175,6 @@
 - `menstruation`：如云端支持则返回最近女性健康记录，否则为 `null`
 - `weather`：如开启天气则返回 `city`, `condition`, `is_rainy`, `temp_c`, `feels_like_c`, `humidity`, `wind_kmh`, `today_min_c`, `today_max_c`, `precip_prob_max`
 - `baseline`：个人静息心率均值、典型入睡/醒来时间、日步数中位数与就绪状态 `ready`
+- `interaction`：`last_chat_at`, `gap_since_chat`, `last_vocal_wake_at`, `gap_since_vocal_wake`
+- `recent_presence`：最近 3 条 `presence.md` 守夜留痕
 - `recent_events`：最近 8 条已触发的状态变化摘要
