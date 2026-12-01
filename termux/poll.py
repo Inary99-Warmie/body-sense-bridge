@@ -668,10 +668,16 @@ def mark_wake_timestamps(now: datetime, events: list[dict], cursor: dict) -> Non
 
 # ---------- 3) 夜间睡眠过程曲线 ----------
 
-def _infer_sleep_stage_map(items: list[dict], stages_summary: dict) -> dict[int, str]:
+def _infer_sleep_stage_map(items: list[dict], stages_summary) -> dict[int, str]:
     modern = {1: "awake", 2: "deep", 3: "light", 4: "rem", 5: "awake"}
     legacy = {1: "deep", 2: "light", 3: "light", 4: "awake", 5: "rem"}
-    if not items or not stages_summary:
+    if isinstance(stages_summary, list):
+        stages_summary = {
+            str(s.get("stage")): int(_to_num(s.get("minutes")) or 0)
+            for s in stages_summary
+            if isinstance(s, dict) and s.get("stage")
+        }
+    if not items or not isinstance(stages_summary, dict) or not stages_summary:
         return modern
 
     def score_mapping(mp: dict[int, str]) -> int:
