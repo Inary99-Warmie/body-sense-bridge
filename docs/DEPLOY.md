@@ -37,11 +37,15 @@
 
 ## 三、安装前哨脚本
 
+> 💡 **小白防踩坑提示（路径与切后台）**：
+> - 下载/安装目录（一次性使用）是 **`~/storage/downloads/body-sense-bridge/termux`**；安装完成后真正运行的目录固定在 **`~/body-sense-bridge/`**，共享状态文件在 **`/sdcard/body-sense-bridge/`**。请**直接复制下面原命令粘贴**，不要让其他 AI 自己手写或编造路径。
+> - 安装过程中可能持续几分钟到十几分钟，**请勿把 Termux 切去后台或锁屏**，建议先下拉手机通知栏，点一下 Termux 通知里的 **`Acquire wakelock`**，把 Termux 留在前台亮屏（或切小窗）跑完；万一中途断网或中断，重新进入目录再跑一遍 `bash bootstrap.sh` 即可接续。
+
 1. 打开一次 **Termux** 等待初始化出现 `$` 提示符，然后授予共享存储访问权限（只用于写入 `state.json` 等状态快照）：
    ```bash
    termux-setup-storage
    ```
-2. 把本仓库的 `termux/` 文件夹整个放到手机 `Download/body-sense-bridge/`（或直接 `git clone` 本仓库到手机）。
+2. 把本仓库的 `termux/` 文件夹整个放到手机 `Download/body-sense-bridge/`（或直接在 Termux 里执行 `git clone https://github.com/Inary99-Warmie/body-sense-bridge.git ~/storage/downloads/body-sense-bridge`）。
 3. 进入目录并运行一键安装：
    ```bash
    cd ~/storage/downloads/body-sense-bridge/termux
@@ -67,6 +71,10 @@
    ```
    命令会自动弹出手机浏览器进入小米官方确认页面，由**你本人登录并点击「确认并登录」**。成功后凭据将自动锁进 `~/body-sense-bridge/keyring.json`（仅本应用私有可读，`chmod 600`）。
 
+   > ⚠️ **扫码/登录超时常见避坑**：
+   > - **不需要找第二台手机扫码**：如果浏览器没有自动弹出来，直接长按复制 Termux 里打印出来的那串 `https://account.xiaomi.com/...` 链接，粘贴到**本机已经登录过小米账号的浏览器**（如系统自带浏览器或 Chrome）里打开并点「确认并登录」即可。
+   > - **二维码 / 链接只有约 5 分钟（300 秒）有效期**：切去浏览器登录时请确保 Termux 没有被杀后台；如果提示二维码或授权链接失效，回 Termux 重新执行一次上面的 `poll.py login` 获取新链接再试（切勿连续高频反复刷新）。
+
 ---
 
 ## 五、体检、测试与启动
@@ -90,8 +98,9 @@ bash ~/body-sense-bridge/run.sh
 ## 六、关于小米手环通知震动与勿扰模式（避坑说明）
 
 如果你想让 AI 在唤醒回复时顺便震一下你的手环：
-1. 进入 **小米运动健康 App → 设备 → 通知设置 / 消息通知**，勾选打开你的 **AI 前端 App（如 Operit）**；如果启用了 `notify_server` / `poll.py ping` 主动敲手腕，请把 **`Termux:API`** 也一并勾上。
-2. **关于系统勿扰模式（不同品牌差异较大）**：
+1. **先开系统通知权限（最容易漏！）**：进入手机系统 **设置 → 应用管理 → `Termux:API` → 通知管理**，打开 **允许通知**（Android 13 及澎湃 OS 等系统默认关闭，不开会导致通知发不出来、手环也不会震；AI 前端 App 同样需开启系统通知权限）。
+2. **再开手环通知转发**：进入 **小米运动健康 App → 设备 → 通知设置 / 消息通知**，勾选打开你的 **AI 前端 App（如 Operit）**；如果启用了 `notify_server` / `poll.py ping` 主动敲手腕，请把 **`Termux:API`** 也一并勾上。
+3. **关于系统勿扰模式（不同品牌差异较大）**：
    - **支持单应用白名单的系统**（如原生安卓、部分机型）：如果系统勿扰里提供“允许打扰的应用”，直接把 AI 前端放进白名单即可。
    - **砍掉了第三方应用勿扰白名单的系统**（例如小米澎湃OS，或部分深度定制系统）：只要开着手动勿扰，所有第三方 App 的通知都会被拦截，手环也不会震。**建议做法**：白天不要开全天勿扰，只留**夜间定时勿扰**（比如 `00:00 - 09:00`）；如果白天不想被无关软件吵到，只需在小米运动健康的“消息通知”里**只勾选你的 AI 前端和必要联系人**即可，手腕一样清净。
    - 夜间休息时，前哨本身在 `quiet_hours`（默认 `23:00 - 07:30`）与推演入睡事件中都会附上 `quiet: true` 静默提示，防止 AI 在你睡着后发提醒吵醒你。
@@ -116,3 +125,5 @@ bash ~/body-sense-bridge/run.sh
   小米运动健康在手机长时间未点亮时，可能会攒一批数据才打包上云。如你习惯长时间息屏，可适当调大 `config.json` 中的 `data_gap_minutes`（如改为 `240`）或关闭 `events_enabled.data_gap`。
 - **手机重启后要重新运行吗？**
   需要。重启后打开 Termux 运行 `bash ~/body-sense-bridge/run.sh` 即可；进阶用户也可配合 `Termux:Boot` 自动拉起。
+- **想让自己的 AI 帮我照着文档装，怎么发给它才不会编错路径？**
+  不要只跟 AI 说“去看那个仓库”。如果手机端 AI 不能直接联网读 GitHub 全文，请直接打开本指南（`docs/DEPLOY.md`）和前端接入指南（`docs/FRONTEND_GUIDE.md`），把正文直接复制发给它，并附一句“**请严格按文档原命令一步步带我执行，不要自己改写 `~/body-sense-bridge/` 路径**”。
