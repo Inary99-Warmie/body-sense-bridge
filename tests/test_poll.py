@@ -372,6 +372,166 @@ class PollUnitTest(unittest.TestCase):
                     srv.shutdown()
                     srv.server_close()
 
+    def test_sleep_onset_curve_wakeup_dedup_and_audit_fixes(self):
+        import asyncio
+        import os
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            shared_dir = td_path / "shared"
+            shared_dir.mkdir(parents=True, exist_ok=True)
+            cfg = {"user_name": "测试者", "state_dir": str(shared_dir), "wake_mode": "file_only"}
+            _, chat_path = poll.get_extra_state_paths(cfg)
+            baseline = {"ready": True, "resting_hr_mean": 60.0, "resting_hr_std": 6.0, "sleep_onset_typical": "02:45"}
+
+            # 1) sleep_onset fires on genuine calm sleep HR curve even with 50-min batched HR age & no steps
+            now_sleep = datetime(2026, 12, 30, 3, 40, tzinfo=poll.TZ)
+            q1 = MockQueryService(now_sleep)
+            q1.daily = []
+            q1.sleeps = []
+            q1.hrs = [
+                {"timestamp": (now_sleep - timedelta(minutes=95)).isoformat(), "bpm": 58, "sample_type": "passive"},
+                {"timestamp": (now_sleep - timedelta(minutes=80)).isoformat(), "bpm": 57, "sample_type": "passive"},
+                {"timestamp": (now_sleep - timedelta(minutes=65)).isoformat(), "bpm": 56, "sample_type": "passive"},
+                {"timestamp": (now_sleep - timedelta(minutes=50)).isoformat(), "bpm": 55, "sample_type": "passive"},
+            ]
+            st1 = poll.build_state(q1, now_sleep, ["heart_rate"], [], baseline, None, {}, cfg=cfg)
+            evs1 = poll.evaluate_events(q1, now_sleep, st1, baseline, {"initialized": True}, cfg)
+            self.assertTrue(any(e["reason"] == "sleep_onset" and e["quiet"] is True for e in evs1), evs1)
+
+            # 2) sleep_onset rejects lying in bed chatting (last_chat_at 10m ago)
+            poll.record_last_chat_timestamp(path=chat_path, now=now_sleep - timedelta(minutes=10))
+            evs_chat = poll.evaluate_events(q1, now_sleep, st1, baseline, {"initialized": True}, cfg)
+            self.assertFalse(any(e["reason"] == "sleep_onset" for e in evs_chat), evs_chat)
+
+            # 3) sleep_onset rejects awake noisy HR (66-75 bpm)
+            poll.record_last_chat_timestamp(path=chat_path, now=now_sleep - timedelta(hours=3))
+            q1.hrs = [
+                {"timestamp": (now_sleep - timedelta(minutes=50)).isoformat(), "bpm": 69, "sample_type": "passive"},
+                {"timestamp": (now_sleep - timedelta(minutes=40)).isoformat(), "bpm": 74, "sample_type": "passive"},
+                {"timestamp": (now_sleep - timedelta(minutes=30)).isoformat(), "bpm": 67, "sample_type": "passive"},
+                {"timestamp": (now_sleep - timedelta(minutes=15)).isoformat(), "bpm": 72, "sample_type": "passive"},
+            ]
+            st_noisy = poll.build_state(q1, now_sleep, ["heart_rate"], [], baseline, None, {}, cfg=cfg)
+            evs_noisy = poll.evaluate_events(q1, now_sleep, st_noisy, baseline, {"initialized": True}, cfg)
+            self.assertFalse(any(e["reason"] == "sleep_onset" for e in evs_noisy), evs_noisy)
+
+            # 4) wake_up fires from raw sleep and does NOT double-fire when daily_report arrives 1h later
+            now_wake = datetime(2026, 12, 30, 9, 45, tzinfo=poll.TZ)
+            qw = MockQueryService(now_wake)
+            qw.sleeps = [{
+                "sleep_id": "raw_1_2",
+                "start_at": "2026-12-30T02:30:00+08:00",
+                "end_at": "2026-12-30T09:28:00+08:00",
+                "duration_minutes": 418,
+                "time_asleep_minutes": 418,
+                "time_awake_minutes": 0,
+                "is_nap": False,
+            }]
+            cur_w = {"initialized": True}
+            stw1 = poll.build_state(qw, now_wake, ["sleep"], [], baseline, None, cur_w, cfg=cfg)
+            evw1 = poll.evaluate_events(qw, now_wake, stw1, baseline, cur_w, cfg)
+            self.assertTrue(any(e["reason"] == "wake_up" for e in evw1), evw1)
+
+            qw.sleeps = [{
+                "sleep_id": "daily_report_2026-12-30_0",
+                "start_at": "2026-12-30T02:30:00+08:00",
+                "end_at": "2026-12-30T09:35:00+08:00",
+                "duration_minutes": 420,
+                "time_asleep_minutes": 420,
+                "time_awake_minutes": 5,
+                "is_nap": False,
+            }]
+            stw2 = poll.build_state(qw, now_wake + timedelta(hours=1), ["sleep"], [], baseline, None, cur_w, cfg=cfg)
+            evw2 = poll.evaluate_events(qw, now_wake + timedelta(hours=1), stw2, baseline, cur_w, cfg)
+            self.assertFalse(any(e["reason"] == "wake_up" for e in evw2), evw2)
+
+            # 5) Future timestamp in last_chat.json falls back to file mtime
+            future_dt = now_wake + timedelta(hours=2)
+            chat_path.write_text(json.dumps({"last_chat_at": future_dt.isoformat()}), "utf-8")
+            real_mtime = (now_wake - timedelta(minutes=25)).timestamp()
+            os.utime(chat_path, (real_mtime, real_mtime))
+            got_chat = poll._read_last_chat_dt(chat_path, now=now_wake)
+            self.assertIsNotNone(got_chat)
+            self.assertAlmostEqual(got_chat.timestamp(), real_mtime, delta=2.0)
+
+            # 6) Midnight HR carryover in build_state (00:10 with no today samples yet)
+            mid_now = datetime(2026, 12, 30, 0, 10, tzinfo=poll.TZ)
+            qm = MockQueryService(mid_now)
+            qm.hrs = [{"timestamp": "2026-12-29T23:55:00+08:00", "bpm": 61, "sample_type": "passive"}]
+            stm = poll.build_state(qm, mid_now, ["heart_rate"], [], baseline, None, {}, cfg=cfg)
+            self.assertIsNotNone(stm["heart_rate"])
+            self.assertEqual(stm["heart_rate"]["bpm"], 61)
+            self.assertEqual(stm["sync"]["hr_samples_today"], 0)
+
+            # 7) late_awake requires >= 2 samples and fresh HR (<=45m)
+            la_now = datetime(2026, 12, 30, 3, 15, tzinfo=poll.TZ)
+            qla = MockQueryService(la_now)
+            qla.hrs = [{"timestamp": "2026-12-30T03:00:00+08:00", "bpm": 88, "sample_type": "passive"}]
+            stla = poll.build_state(qla, la_now, ["heart_rate"], [], baseline, None, {}, cfg=cfg)
+            evla = poll.evaluate_events(qla, la_now, stla, baseline, {"initialized": True}, cfg)
+            self.assertFalse(any(e["reason"] == "late_awake" for e in evla), evla)
+
+            # 8) _fallback_sync_sleep handles mismatched total_duration & raw sleep fast path
+            #    _fallback_sync_daily_activity handles missing calories
+            import types
+
+            fake_models = types.ModuleType("mi_fitness_mcp.models")
+
+            class _FakeObj:
+                def __init__(self, **kw):
+                    self.__dict__.update(kw)
+
+            fake_models.SleepSession = _FakeObj
+            fake_models.SleepStage = _FakeObj
+            fake_models.DailyActivity = _FakeObj
+            fake_pkg = types.ModuleType("mi_fitness_mcp")
+            fake_pkg.models = fake_models
+
+            bed = int(datetime(2026, 12, 30, 2, 0, tzinfo=poll.TZ).timestamp())
+            wake = int(datetime(2026, 12, 30, 9, 0, tzinfo=poll.TZ).timestamp())
+
+            class FakeAdapter:
+                region = "cn"
+
+                def _parse_value(self, item):
+                    return item["value"]
+
+                async def _fetch_daily_reports(self, key, start, end):
+                    if key == "sleep":
+                        return [{
+                            "time": wake,
+                            "update_time": wake,
+                            "value": {
+                                "total_duration": 999,
+                                "sleep_score": 80,
+                                "segment_details": [{"bedtime": bed, "wake_up_time": wake, "duration": 420, "sleep_deep_duration": 90}],
+                            },
+                        }]
+                    if key == "steps":
+                        return [{"time": wake, "update_time": wake, "value": {"steps": 1234, "distance": 900}}]
+                    return []
+
+                async def _fetch_key(self, key, start, end):
+                    if key == "sleep":
+                        return [{"time": wake, "update_time": wake, "value": {"bedtime": bed, "wake_up_time": wake, "duration": 420}}]
+                    return []
+
+            saved_batches = []
+
+            class FakeDB:
+                def insert_records_batch(self, dtype, batch):
+                    saved_batches.append((dtype, batch))
+                    return [True] * len(batch)
+
+            with patch.dict(sys.modules, {"mi_fitness_mcp": fake_pkg, "mi_fitness_mcp.models": fake_models}):
+                cnt_sl = asyncio.run(poll._fallback_sync_sleep(FakeAdapter(), FakeDB(), "u1", "2026-12-29", "2026-12-30"))
+                self.assertEqual(cnt_sl, 2)
+                cnt_act = asyncio.run(poll._fallback_sync_daily_activity(FakeAdapter(), FakeDB(), "u1", "2026-12-29", "2026-12-30"))
+                self.assertEqual(cnt_act, 1)
+                self.assertEqual(saved_batches[-1][0], "daily_activity")
+                self.assertEqual(saved_batches[-1][1][0].steps, 1234)
+
 
 if __name__ == "__main__":
     unittest.main()

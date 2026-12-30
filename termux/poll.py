@@ -54,6 +54,10 @@ except Exception:
 KEYRING_SERVICE = "mi-fitness-mcp"
 LOGIN_URL_ENDPOINT = "https://account.xiaomi.com/longPolling/loginUrl"
 LOGIN_PREFIX = "&&&START&&&"
+BROWSER_UA = (
+    "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+)
 
 # ---- 检测默认参数（可通过 config.json 覆盖）----
 MIN_POLL_INTERVAL_MINUTES = 5  # 安全下限，防止高频拉取触发账号风控
@@ -286,65 +290,146 @@ def build_mi_config():
 
 # ---------- 登录（仅由本人手动触发） ----------
 
-def cmd_login() -> int:
+def _strip_login_prefix(text: str) -> dict:
+    raw = str(text or "")
+    if raw.startswith(LOGIN_PREFIX):
+        raw = raw[len(LOGIN_PREFIX):]
+    return json.loads(raw)
+
+
+def _is_login_expired_code(code) -> bool:
+    return code not in (0, None, "0")
+
+
+def cmd_login(argv: list[str] | None = None) -> int:
+    argv = list(argv or [])
+    skip_wait = "--now" in argv
     install_file_keyring()
-    params = {
-        "_qrsize": "480",
-        "qs": "%3Fsid%3Dxiaomiio%26_json%3Dtrue",
-        "callback": "https://sts.api.io.mi.com/sts",
-        "_hasLogo": "false",
-        "sid": "xiaomiio",
-        "serviceParam": "",
-        "_locale": "zh_CN",
-        "_dc": str(int(time.time() * 1000)),
-    }
-    try:
-        with httpx.Client(timeout=20) as client:
-            resp = client.get(LOGIN_URL_ENDPOINT, params=params)
-        text = resp.text
-        if text.startswith(LOGIN_PREFIX):
-            text = text[len(LOGIN_PREFIX):]
-        data = json.loads(text)
-    except Exception as exc:
-        print(f"请求小米登录服务失败: {exc}")
-        return 1
-
-    login_url = data.get("loginUrl", "")
-    lp = data.get("lp", "")
-    expires_in = int(data.get("timeout", 300))
-    if not login_url or not lp:
-        print("小米没有返回登录会话，稍后重试。返回字段：", list(data)[:8])
-        return 1
-
-    print("即将打开浏览器前往小米登录页——请由本人完成登录并点「确认并登录」。")
-    print("如果浏览器未自动弹出，请手动复制以下链接到手机浏览器打开：")
-    print(f"  {login_url}")
-    if shutil.which("termux-open-url"):
-        subprocess.run(["termux-open-url", login_url], check=False)
-
-    deadline = time.time() + expires_in + 10
-    confirmed = None
-    while time.time() < deadline:
-        time.sleep(5)
+    interactive = sys.stdin.isatty() and not skip_wait
+    if interactive:
+        print("【登录前两件小事，避免报“二维码过期”】")
+        print("  1. 先在手机浏览器打开 https://account.xiaomi.com 登录好你的小米账号；")
+        print("  2. 登录这 1 分钟先关闭 VPN / 海外代理，保证 Termux 与浏览器走同一网络。")
         try:
-            with httpx.Client(timeout=35) as client:
-                r = client.get(lp)
-            if r.status_code != 200:
-                continue
-            t = r.text
-            if t.startswith(LOGIN_PREFIX):
-                t = t[len(LOGIN_PREFIX):]
-            body = json.loads(t)
-        except (httpx.HTTPError, ValueError):
-            continue
-        if body.get("code") == 0 and body.get("userId"):
-            confirmed = body
-            break
-        remain = int(deadline - time.time())
-        print(f"  ……等待确认（还剩 {remain} 秒）")
+            input("准备好后按回车生成确认链接……")
+        except (EOFError, KeyboardInterrupt):
+            print("\n已取消登录。")
+            return 1
+
+    state_dir, _, _, _ = get_state_paths(load_user_config())
+    url_file = state_dir / "login_url.txt"
+    max_attempts = 3
+    confirmed = None
+    try:
+        for attempt in range(1, max_attempts + 1):
+            params = {
+                "_qrsize": "480",
+                "qs": "%3Fsid%3Dxiaomiio%26_json%3Dtrue",
+                "callback": "https://sts.api.io.mi.com/sts",
+                "_hasLogo": "false",
+                "sid": "xiaomiio",
+                "serviceParam": "",
+                "_locale": "zh_CN",
+                "_dc": str(int(time.time() * 1000)),
+            }
+            with httpx.Client(
+                timeout=20.0,
+                headers={"User-Agent": BROWSER_UA},
+                follow_redirects=True,
+            ) as client:
+                try:
+                    resp = client.get(LOGIN_URL_ENDPOINT, params=params)
+                    data = _strip_login_prefix(resp.text)
+                except Exception as exc:
+                    print(f"请求小米登录服务失败（第 {attempt}/{max_attempts} 次）: {exc}")
+                    if interactive and attempt < max_attempts:
+                        ans = input("按回车重试，或输入 q 退出: ").strip().lower()
+                        if ans == "q":
+                            return 1
+                        continue
+                    return 1
+
+                login_url = data.get("loginUrl", "")
+                lp = data.get("lp", "")
+                expires_in = int(data.get("timeout", 300) or 300)
+                if not login_url or not lp:
+                    print("小米没有返回登录会话，稍后重试。返回字段：", list(data)[:8])
+                    return 1
+
+                try:
+                    if state_dir.parent.exists():
+                        state_dir.mkdir(parents=True, exist_ok=True)
+                        url_file.write_text(login_url + "\n", encoding="utf-8")
+                except OSError:
+                    pass
+
+                print(f"\n[第 {attempt}/{max_attempts} 次] 即将打开浏览器前往小米登录页——请由本人完成登录并点「确认并登录」（约 {expires_in} 秒有效）。")
+                print("如果浏览器未自动弹出，直接复制下面链接（也已临时存到 login_url.txt，退出自动删）：")
+                print(f"  {login_url}")
+                if shutil.which("termux-open-url"):
+                    subprocess.run(["termux-open-url", login_url], check=False)
+
+                deadline = time.time() + expires_in + 10
+                expired_reason = ""
+                while time.time() < deadline:
+                    try:
+                        r = client.get(lp, timeout=65.0)
+                    except httpx.ReadTimeout:
+                        remain = max(0, int(deadline - time.time()))
+                        print(f"  ……等待确认（还剩 {remain} 秒）", flush=True)
+                        time.sleep(1)
+                        continue
+                    except httpx.HTTPError as exc:
+                        print(f"  网络抖动：{exc}，稍候继续等待…", flush=True)
+                        time.sleep(2)
+                        continue
+
+                    if r.status_code == 408:
+                        time.sleep(1)
+                        continue
+                    if r.status_code in (400, 404, 410):
+                        expired_reason = f"服务端返回 HTTP {r.status_code}（链接已过期）"
+                        break
+                    if r.status_code != 200:
+                        time.sleep(2)
+                        continue
+                    try:
+                        body = _strip_login_prefix(r.text)
+                    except ValueError:
+                        time.sleep(1)
+                        continue
+                    if body.get("code") == 0 and body.get("userId"):
+                        confirmed = body
+                        break
+                    if _is_login_expired_code(body.get("code")):
+                        expired_reason = f"小米返回过期/失效（code={body.get('code')}）"
+                        break
+                    remain = max(0, int(deadline - time.time()))
+                    print(f"  ……等待确认（还剩 {remain} 秒）", flush=True)
+                    time.sleep(1)
+
+            if confirmed:
+                break
+            reason_txt = expired_reason or "等待超时"
+            print(f"本次登录未完成：{reason_txt}。")
+            if interactive and attempt < max_attempts:
+                try:
+                    ans = input("链接已过期，按回车立刻换一条新链接（输入 q 退出）: ").strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    return 1
+                if ans == "q":
+                    return 1
+            else:
+                break
+    finally:
+        try:
+            if url_file.exists():
+                url_file.unlink()
+        except OSError:
+            pass
 
     if not confirmed:
-        print("本次登录超时。请稍后再试一次: python poll.py login")
+        print("本次登录未成功。请确认浏览器已登录 account.xiaomi.com 且暂时关闭代理，稍后再试: python poll.py login")
         return 1
 
     user_id = str(confirmed["userId"])
@@ -621,33 +706,43 @@ def record_last_chat_timestamp(path: Path, now: datetime | None = None, source: 
     return {"ok": True, **cur}
 
 
-def _read_last_chat_dt(path: Path) -> datetime | None:
+def _read_last_chat_dt(path: Path, now: datetime | None = None) -> datetime | None:
     if not path.exists():
         return None
+    cur_now = now or local_now()
     try:
         raw = path.read_text("utf-8").strip()
     except OSError:
         return None
-    if not raw:
-        return None
+    parsed: datetime | None = None
+    if raw:
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                candidates = []
+                for k in ("last_chat_at", "last_user_at", "last_ai_at", "updated_at", "at"):
+                    dt = _parse_dt(obj.get(k))
+                    if dt:
+                        candidates.append(dt)
+                parsed = max(candidates) if candidates else None
+            elif isinstance(obj, str):
+                parsed = _parse_dt(obj)
+        except ValueError:
+            parsed = _parse_dt(raw)
+    if parsed and parsed <= cur_now + timedelta(minutes=10):
+        return parsed
+    # If a timestamp was written >10m in the future, fall back to file mtime
     try:
-        obj = json.loads(raw)
-        if isinstance(obj, dict):
-            candidates = []
-            for k in ("last_chat_at", "last_user_at", "last_ai_at", "updated_at", "at"):
-                dt = _parse_dt(obj.get(k))
-                if dt:
-                    candidates.append(dt)
-            return max(candidates) if candidates else None
-        if isinstance(obj, str):
-            return _parse_dt(obj)
-    except ValueError:
-        return _parse_dt(raw)
+        mtime_dt = datetime.fromtimestamp(path.stat().st_mtime, tz=TZ)
+        if mtime_dt <= cur_now + timedelta(minutes=10):
+            return mtime_dt
+    except OSError:
+        pass
     return None
 
 
 def build_interaction_info(now: datetime, cursor: dict, last_chat_file: Path) -> dict:
-    chat_dt = _read_last_chat_dt(last_chat_file)
+    chat_dt = _read_last_chat_dt(last_chat_file, now=now)
     vocal_dt = _parse_dt(cursor.get("last_vocal_wake_at"))
     wake_dt = _parse_dt(cursor.get("last_wake_at"))
     return {
@@ -894,10 +989,17 @@ def build_state(
     yesterday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
     week_ago = (now - timedelta(days=7)).strftime("%Y-%m-%d")
 
-    hr_list = q.get_heart_rate_samples(today, today) or []
+    hr_two_days = q.get_heart_rate_samples(yesterday, today) or []
+    hr_list = [s for s in hr_two_days if str(s.get("timestamp") or "").startswith(today)]
+    hr_passive_all = [s for s in hr_two_days if s.get("sample_type", "passive") in ("passive", "active") and _to_num(s.get("bpm"))]
     hr_passive = [s for s in hr_list if s.get("sample_type", "passive") in ("passive", "active") and _to_num(s.get("bpm"))]
     hr_resting = [s for s in hr_list if s.get("sample_type") == "resting" and _to_num(s.get("bpm"))]
     hr_latest = hr_passive[-1] if hr_passive else (hr_list[-1] if hr_list else None)
+    if hr_latest is None and hr_passive_all:
+        cand = hr_passive_all[-1]
+        cand_age = _age_minutes(cand.get("timestamp"), now)
+        if cand_age is not None and cand_age <= 360:
+            hr_latest = cand
     hr_bpms = [_to_num(s.get("bpm")) for s in hr_passive if _to_num(s.get("bpm"))]
 
     spo2_list = q.get_spo2_samples(today, today) or []
@@ -1065,20 +1167,135 @@ def _format_sleep_brief(sl: dict) -> str:
     return "，".join(parts) + "）"
 
 
+def _sleep_window_seen(sl: dict, seen_ids: set[str], seen_windows: list[list[int]]) -> bool:
+    sid = str(sl.get("sleep_id") or "")
+    if sid and sid in seen_ids:
+        return True
+    end_dt = _parse_dt(sl.get("end_at"))
+    if end_dt is None:
+        return False
+    end_ts = int(end_dt.timestamp())
+    for win in seen_windows:
+        if not isinstance(win, (list, tuple)) or len(win) < 2:
+            continue
+        if abs(end_ts - int(win[1])) <= 45 * 60:
+            return True
+    return False
+
+
+def _mark_sleep_window_seen(sl: dict, seen_ids: set[str], seen_windows: list[list[int]]) -> None:
+    sid = str(sl.get("sleep_id") or "")
+    if sid:
+        seen_ids.add(sid)
+    st_dt = _parse_dt(sl.get("start_at"))
+    en_dt = _parse_dt(sl.get("end_at"))
+    if en_dt is not None:
+        s_ts = int(st_dt.timestamp()) if st_dt else int(en_dt.timestamp())
+        e_ts = int(en_dt.timestamp())
+        if not any(isinstance(w, (list, tuple)) and len(w) >= 2 and abs(e_ts - int(w[1])) <= 45 * 60 for w in seen_windows):
+            seen_windows.append([s_ts, e_ts])
+
+
+def _detect_sleep_onset_curve(
+    q,
+    now: datetime,
+    state: dict,
+    baseline: dict,
+    cursor: dict,
+    last_chat_file: Path,
+) -> dict | None:
+    cur_min = now.hour * 60 + now.minute
+    if not (cur_min >= 22 * 60 or cur_min < 7 * 60 + 30):
+        return None
+
+    # No onset alert if user chatted within the last 30 minutes
+    chat_dt = _read_last_chat_dt(last_chat_file, now=now)
+    if chat_dt is not None and 0 <= (now - chat_dt).total_seconds() < 30 * 60:
+        return None
+
+    # No onset alert right after waking up (<2h)
+    sl = state.get("sleep_last_night")
+    if isinstance(sl, dict) and sl.get("end_at"):
+        sl_end = _parse_dt(sl.get("end_at"))
+        if sl_end is not None and -600 <= (now - sl_end).total_seconds() <= 2 * 3600:
+            return None
+
+    # Non-blocking step guard: only veto if today_activity shows active walking (>15 steps)
+    act_info = state.get("today_activity")
+    today = now.strftime("%Y-%m-%d")
+    if isinstance(act_info, dict) and cursor.get("last_steps_day") == today:
+        prev_steps = _to_num(cursor.get("last_steps"))
+        cur_steps = _to_num(act_info.get("steps"))
+        if prev_steps is not None and cur_steps is not None and (cur_steps - prev_steps) > 15:
+            return None
+
+    yesterday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+    pts: list[tuple[datetime, float]] = []
+    for s in q.get_heart_rate_samples(yesterday, today) or []:
+        if s.get("sample_type", "passive") not in ("passive", "active"):
+            continue
+        dt = _parse_dt(s.get("timestamp"))
+        bpm = _to_num(s.get("bpm"))
+        if dt is None or bpm is None or bpm <= 0 or dt > now:
+            continue
+        if (now - dt).total_seconds() <= 150 * 60:
+            pts.append((dt, float(bpm)))
+    if not pts:
+        return None
+    pts.sort(key=lambda x: x[0])
+    latest_dt = pts[-1][0]
+    latest_age = int((now - latest_dt).total_seconds() // 60)
+    if latest_age > 90:
+        return None
+
+    win_start = latest_dt - timedelta(minutes=55)
+    win = [(dt, bpm) for dt, bpm in pts if dt >= win_start]
+    if len(win) < 4:
+        return None
+    span_min = (latest_dt - win[0][0]).total_seconds() / 60.0
+    if span_min < 35:
+        return None
+
+    bpms = [b for _, b in win]
+    med_hr = float(_median(bpms))
+    max_hr = max(bpms)
+    ref_rest = float(baseline.get("resting_hr_mean") or 62.0)
+    raw_std = _to_num(baseline.get("resting_hr_std"))
+    ref_std = max(4.0, min(8.0, float(raw_std if raw_std is not None else 6.0)))
+
+    med_limit = ref_rest + max(5.0, 0.8 * ref_std)
+    max_limit = ref_rest + max(12.0, 2.0 * ref_std)
+    calm_limit = ref_rest + max(7.0, 1.1 * ref_std)
+    calm_ratio = sum(1 for b in bpms if b <= calm_limit) / len(bpms)
+
+    if med_hr <= med_limit and max_hr <= max_limit and calm_ratio >= 0.75:
+        return {
+            "median_bpm": round(med_hr, 1),
+            "max_bpm": round(max_hr, 1),
+            "sample_count": len(bpms),
+            "span_minutes": int(round(span_min)),
+            "latest_age": latest_age,
+        }
+    return None
+
+
 def evaluate_events(q, now: datetime, state: dict, baseline: dict, cursor: dict, cfg: dict | None = None) -> list[dict]:
     """检测状态变化与异常；首轮仅初始化游标，避免拿历史数据刷屏。"""
     cfg = cfg if cfg is not None else load_user_config()
     uname = str(cfg.get("user_name") or "你")
     data_gap_mins = int(_to_num(cfg.get("data_gap_minutes")) or DEFAULT_DATA_GAP_MINUTES)
     quiet_now = is_quiet_hours(now, cfg)
+    _, last_chat_file = get_extra_state_paths(cfg)
 
     initialized = bool(cursor.get("initialized"))
     seen_sleeps = set(cursor.get("seen_sleep_ids", []))
+    seen_sleep_windows = [list(w) for w in (cursor.get("seen_sleep_windows") or []) if isinstance(w, (list, tuple)) and len(w) >= 2]
     seen_workouts = set(cursor.get("seen_workout_ids", []))
     seen_abnormals = set(cursor.get("seen_abnormal_ids", []))
     events: list[dict] = []
 
     today = now.strftime("%Y-%m-%d")
+    hhmm = now.strftime("%H:%M")
     hr_info = state.get("heart_rate") or {}
     act_info = state.get("today_activity") or {}
     cur_steps = _to_num(act_info.get("steps")) or 0
@@ -1086,27 +1303,30 @@ def evaluate_events(q, now: datetime, state: dict, baseline: dict, cursor: dict,
     if cursor.get("last_steps_day") != today:
         prev_steps = None
 
-    # 1. 主睡眠醒来
+    # 1. 主睡眠醒来（raw 与 daily_report 按 45 分钟醒来窗口自动去重，不重复报）
     sl = state.get("sleep_last_night")
     if sl and sl.get("sleep_id"):
-        sid = sl["sleep_id"]
-        if sid not in seen_sleeps:
-            seen_sleeps.add(sid)
+        if not _sleep_window_seen(sl, seen_sleeps, seen_sleep_windows):
+            _mark_sleep_window_seen(sl, seen_sleeps, seen_sleep_windows)
             end_dt = _parse_dt(sl.get("end_at"))
             fresh = end_dt is not None and (now - end_dt).total_seconds() <= 12 * 3600
-            if initialized and fresh and event_enabled(cfg, "wake_up"):
+            dur = int(_to_num(sl.get("time_asleep_minutes")) or _to_num(sl.get("duration_minutes")) or 0)
+            if initialized and fresh and dur >= 90 and event_enabled(cfg, "wake_up"):
+                is_early_brief = ("00:00" <= hhmm < "06:30") and dur < 180
                 events.append({
                     "reason": "wake_up",
                     "priority": "normal",
-                    "quiet": False,
+                    "quiet": is_early_brief,
                     "message": f"{uname}醒啦：{_format_sleep_brief(sl)}",
                 })
+        else:
+            seen_sleeps.add(str(sl["sleep_id"]))
 
     # 2. 小睡醒来
     for nap in state.get("naps_today") or []:
         nid = nap.get("sleep_id")
-        if nid and nid not in seen_sleeps:
-            seen_sleeps.add(nid)
+        if nid and not _sleep_window_seen(nap, seen_sleeps, seen_sleep_windows):
+            _mark_sleep_window_seen(nap, seen_sleeps, seen_sleep_windows)
             end_dt = _parse_dt(nap.get("end_at"))
             fresh = end_dt is not None and (now - end_dt).total_seconds() <= 6 * 3600
             if initialized and fresh and event_enabled(cfg, "nap_wake"):
@@ -1118,6 +1338,8 @@ def evaluate_events(q, now: datetime, state: dict, baseline: dict, cursor: dict,
                     "quiet": False,
                     "message": f"{uname}刚小睡醒来（{st}-{en}，{nap.get('minutes') or '?'} 分钟）",
                 })
+        elif nid:
+            seen_sleeps.add(str(nid))
 
     # 3. 单次运动完成
     for w in state.get("workouts_today") or []:
@@ -1164,32 +1386,22 @@ def evaluate_events(q, now: datetime, state: dict, baseline: dict, cursor: dict,
                 "message": f"{uname}刚明显活动起来（最近新增 {int(step_delta)} 步，今日累计 {int(cur_steps)} 步{bpm_txt}）",
             })
 
-    # 6. 夜间入睡倾向（步数静止 + 平稳低心率；强制 quiet=True 不吵醒）
-    hhmm = now.strftime("%H:%M")
-    night_window = (hhmm >= "21:30" or hhmm < "05:30")
-    flat_rounds = int(cursor.get("night_flat_rounds", 0))
-    if night_window and prev_steps is not None and cur_steps == prev_steps:
-        hr_bpm = hr_info.get("bpm")
-        ref_rest = baseline.get("resting_hr_mean") or 65
-        if hr_bpm is not None and hr_bpm <= ref_rest + 8 and (hr_info.get("age_minutes") or 999) <= 40:
-            flat_rounds += 1
-        else:
-            flat_rounds = 0
-    else:
-        flat_rounds = 0
-    cursor["night_flat_rounds"] = flat_rounds
-
-    if initialized and night_window and flat_rounds >= SLEEP_ONSET_FLAT_ROUNDS and event_enabled(cfg, "sleep_onset"):
+    # 6. 夜间入睡倾向（基于心率曲线窗口 + 对话静默守卫；强制 quiet=True 不吵醒）
+    onset_info = _detect_sleep_onset_curve(q, now, state, baseline, cursor, last_chat_file)
+    if initialized and onset_info and event_enabled(cfg, "sleep_onset"):
         if _cooldown_ok(cursor, "sleep_onset", now, hours=8):
             _mark_cooldown(cursor, "sleep_onset", now)
             events.append({
                 "reason": "sleep_onset",
                 "priority": "normal",
                 "quiet": True,
-                "message": f"{uname}可能已经入睡了（心率平稳在 {int(hr_info.get('bpm') or 0)} bpm，步数连续静止；请勿发震动通知打扰）",
+                "message": (
+                    f"{uname}可能已经入睡了（近 {onset_info['span_minutes']} 分钟心率中位 "
+                    f"{onset_info['median_bpm']} bpm，{onset_info['sample_count']} 条平稳样本；请勿发震动通知打扰）"
+                ),
             })
 
-    # 7. 凌晨清醒提醒
+    # 7. 凌晨清醒提醒（需 >=2 条样本且最新样本 <=45m）
     if initialized and "02:00" <= hhmm < "05:30" and event_enabled(cfg, "late_awake"):
         hr_samples = q.get_heart_rate_samples(today, today) or []
         night_hrs = [
@@ -1198,7 +1410,14 @@ def evaluate_events(q, now: datetime, state: dict, baseline: dict, cursor: dict,
             and s.get("sample_type", "passive") == "passive"
         ]
         m = baseline.get("resting_hr_mean") or 63
-        if night_hrs and min(night_hrs[-2:]) >= m + 15 and _cooldown_ok(cursor, "late_awake", now, hours=4):
+        hr_age = hr_info.get("age_minutes")
+        if (
+            len(night_hrs) >= 2
+            and hr_age is not None
+            and hr_age <= 45
+            and min(night_hrs[-2:]) >= m + 15
+            and _cooldown_ok(cursor, "late_awake", now, hours=4)
+        ):
             _mark_cooldown(cursor, "late_awake", now)
             events.append({
                 "reason": "late_awake",
@@ -1336,6 +1555,7 @@ def evaluate_events(q, now: datetime, state: dict, baseline: dict, cursor: dict,
 
     cursor["initialized"] = True
     cursor["seen_sleep_ids"] = sorted(seen_sleeps)[-60:]
+    cursor["seen_sleep_windows"] = sorted(seen_sleep_windows, key=lambda w: int(w[1]))[-60:]
     cursor["seen_workout_ids"] = sorted(seen_workouts)[-60:]
     cursor["seen_abnormal_ids"] = sorted(seen_abnormals)[-60:]
     cursor["last_steps"] = cur_steps
@@ -1476,18 +1696,18 @@ def build_wake_prompt(events: list[dict], state: dict, cfg: dict | None = None) 
 
     if any_quiet:
         lines.append(
-            f"完整快照在 {state_file}。当前为夜间/静默事件，请勿创建系统日程或发震动通知打扰。"
+            f"核心数据已全部附在上方，无需调用 read_file 读取 {state_file}。当前为夜间/静默事件，请勿创建系统日程或发震动通知打扰。"
             f"如果你想留下“我来过”的痕迹，可向 {presence_file} 追加一行（格式：- YYYY-MM-DD HH:MM | 想留的话），写完仍只回复 [SILENT] 即可；不写就直接回 [SILENT]。"
         )
     elif only_checkin:
         uname = str(cfg.get("user_name") or "你")
         lines.append(
-            f"完整快照在 {state_file}。结合当前状态、互动间隙和天气，如果你此刻想对{uname}说句贴心话或轻震一下手环，直接自然回复即可（若你开口回复了，可顺手将当前 ISO 时间写入 {last_chat_file} 的 last_chat_at）；"
+            f"核心数据已全部附在上方，无需调用 read_file 读取 {state_file} 或修改 {last_chat_file}。结合当前状态、互动间隙和天气，如果你此刻想对{uname}说句贴心话或轻震一下手环，直接自然回复即可；"
             f"如果不想打扰，也可先往 {presence_file} 追加一行留痕，再只回复 [SILENT]。"
         )
     else:
         lines.append(
-            f"完整快照在 {state_file}。请按需直接自然回复即可（如已开启通知转发，你的回复通知会推送至手环，无需额外创建系统日程；若你开口回复了，可顺手更新 {last_chat_file}）。"
+            f"核心数据已全部附在上方，无需调用 read_file 读取 {state_file} 或修改 {last_chat_file}。请直接根据上方信息自然回复{str(cfg.get('user_name') or '你')}即可（如已开启通知转发，你的回复通知会推送至手环，无需额外创建系统日程；若确实需要读文件，注意 Operit 的 read_file 参数名为 path 而非 file_path）。"
         )
     return "\n".join(lines)
 
@@ -1518,7 +1738,7 @@ def _build_am_intent_args(cfg: dict, prompt: str, events: list[dict], state_file
             "--ez", "create_if_none", "true",
             "--ez", "show_floating", "true" if op.get("show_floating") else "false",
             "--ez", "stop_after", "false",
-            "--el", "timeout_ms", str(int(op.get("timeout_ms") or 60000)),
+            "--el", "timeout_ms", str(int(op.get("timeout_ms") or 45000)),
         ]
         if op.get("chat_id"):
             args.extend(["--es", "chat_id", str(op["chat_id"])])
@@ -1656,6 +1876,249 @@ def record_and_push_events(now: datetime, events: list[dict], state: dict, cfg: 
         mark_wake_timestamps(now, events, cursor)
 
 
+# ---------- 容错补同步（日报未结算或拆分睡眠出错时，自动走 raw sleep / raw steps） ----------
+
+def _parse_sleep_record_to_model(
+    user_id: str,
+    region: str,
+    seg: dict,
+    *,
+    sleep_id: str,
+    source_record_id: str,
+    collected_at: datetime,
+    sleep_score: int | None = None,
+    default_is_nap: bool = False,
+):
+    from mi_fitness_mcp.models import SleepSession, SleepStage
+
+    bed_ts = _to_num(seg.get("bedtime") or seg.get("device_bedtime") or seg.get("start_time"))
+    wake_ts = _to_num(seg.get("wake_up_time") or seg.get("device_wake_up_time") or seg.get("end_time"))
+    if bed_ts is None or wake_ts is None or wake_ts <= bed_ts:
+        return None
+    start_at = datetime.fromtimestamp(int(bed_ts), tz=TZ)
+    end_at = datetime.fromtimestamp(int(wake_ts), tz=TZ)
+    awake_min = max(0, int(_to_num(seg.get("sleep_awake_duration") or seg.get("awake_duration")) or 0))
+    deep_min = _to_num(seg.get("sleep_deep_duration") or seg.get("deep_duration"))
+    light_min = _to_num(seg.get("sleep_light_duration") or seg.get("light_duration"))
+    rem_min = _to_num(seg.get("sleep_rem_duration") or seg.get("rem_duration"))
+
+    stages = []
+    for sname, smin in (("deep", deep_min), ("light", light_min), ("rem", rem_min)):
+        if smin is not None and smin >= 0:
+            stages.append(SleepStage(stage=sname, minutes=int(smin)))
+
+    dur = _to_num(seg.get("duration"))
+    if dur is None or dur <= 0:
+        if stages:
+            dur = sum(st.minutes for st in stages)
+        else:
+            dur = max(0, int((wake_ts - bed_ts) // 60) - awake_min)
+    dur_int = int(dur)
+    if dur_int <= 0:
+        return None
+
+    if "is_nap" in seg:
+        is_nap = bool(seg.get("is_nap"))
+    else:
+        st_hour = start_at.hour
+        is_nap = default_is_nap or (dur_int < 180 and 9 <= st_hour < 20)
+
+    sc = _to_num(sleep_score if sleep_score is not None else seg.get("sleep_score"))
+    sc_int = int(sc) if (sc is not None and 0 < sc <= 100) else None
+    return SleepSession(
+        id=f"mi_fitness_sleep_{sleep_id}",
+        provider="mi_fitness",
+        source_type="cloud_session",
+        source_record_id=source_record_id,
+        user_id=user_id or "unknown",
+        timezone="Asia/Shanghai" if region in ("", "cn") else "UTC",
+        collected_at=collected_at,
+        sleep_id=sleep_id,
+        start_at=start_at,
+        end_at=end_at,
+        duration_minutes=dur_int,
+        time_asleep_minutes=dur_int,
+        time_awake_minutes=awake_min,
+        sleep_score=sc_int,
+        is_nap=is_nap,
+        stages=stages,
+    )
+
+
+async def _fallback_sync_sleep(adapter, db, user_id: str, yesterday: str, today: str) -> int:
+    region = getattr(adapter, "region", "cn") or "cn"
+    batch = []
+
+    fetch_dr = getattr(adapter, "_fetch_daily_reports", None)
+    parse_fn = getattr(adapter, "_parse_value", None)
+    if fetch_dr and parse_fn:
+        try:
+            dr_items = await fetch_dr("sleep", yesterday, today)
+            by_day: dict[str, tuple[tuple[int, int], dict]] = {}
+            for item in dr_items or []:
+                ts = _to_num(item.get("time"))
+                if ts is None:
+                    continue
+                day = datetime.fromtimestamp(int(ts), tz=TZ).date().isoformat()
+                if not (yesterday <= day <= today):
+                    continue
+                rank = (int(item.get("update_time", 0) or 0), int(item.get("watermark", 0) or 0))
+                if day not in by_day or rank > by_day[day][0]:
+                    by_day[day] = (rank, item)
+            for day, (_, item) in sorted(by_day.items()):
+                try:
+                    payload = parse_fn(item)
+                    segs = payload.get("segment_details")
+                    if not isinstance(segs, list) or not segs:
+                        continue
+                    collected = datetime.fromtimestamp(int(item.get("update_time") or item["time"]), tz=TZ)
+                    for idx, seg in enumerate(sorted(segs, key=lambda s: int(s.get("bedtime") or 0))):
+                        model = _parse_sleep_record_to_model(
+                            user_id,
+                            region,
+                            seg,
+                            sleep_id=f"daily_report_{day}_{idx}",
+                            source_record_id=f"daily_report:{day}",
+                            collected_at=collected,
+                            sleep_score=payload.get("sleep_score") if len(segs) == 1 else None,
+                        )
+                        if model is not None:
+                            batch.append(model)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+    fetch_key = getattr(adapter, "_fetch_key", None)
+    if fetch_key and parse_fn:
+        try:
+            raw_items = await fetch_key("sleep", yesterday, today)
+            for item in raw_items or []:
+                try:
+                    payload = parse_fn(item)
+                    if not isinstance(payload, dict):
+                        continue
+                    bed_ts = _to_num(payload.get("bedtime") or payload.get("device_bedtime") or payload.get("start_time"))
+                    wake_ts = _to_num(payload.get("wake_up_time") or payload.get("device_wake_up_time") or payload.get("end_time"))
+                    if bed_ts is None or wake_ts is None or wake_ts <= bed_ts:
+                        continue
+                    end_day = datetime.fromtimestamp(int(wake_ts), tz=TZ).date().isoformat()
+                    if not (yesterday <= end_day <= today):
+                        continue
+                    ts = _to_num(item.get("update_time") or item.get("time") or wake_ts)
+                    collected = datetime.fromtimestamp(int(ts), tz=TZ)
+                    model = _parse_sleep_record_to_model(
+                        user_id,
+                        region,
+                        payload,
+                        sleep_id=f"raw_{int(bed_ts)}_{int(wake_ts)}",
+                        source_record_id=f"raw:{int(bed_ts)}",
+                        collected_at=collected,
+                    )
+                    if model is not None:
+                        batch.append(model)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+    if batch:
+        await asyncio.to_thread(db.insert_records_batch, "sleep", batch)
+    return len(batch)
+
+
+async def _fallback_sync_daily_activity(adapter, db, user_id: str, yesterday: str, today: str) -> int:
+    from mi_fitness_mcp.models import DailyActivity
+
+    region = getattr(adapter, "region", "cn") or "cn"
+    fetch_dr = getattr(adapter, "_fetch_daily_reports", None)
+    fetch_key = getattr(adapter, "_fetch_key", None)
+    parse_fn = getattr(adapter, "_parse_value", None)
+    batch = []
+    have_days: set[str] = set()
+
+    if fetch_dr and parse_fn:
+        steps_by_day: dict[str, tuple[tuple[int, int], dict]] = {}
+        kcal_by_day: dict[str, tuple[tuple[int, int], dict]] = {}
+        for key, target in (("steps", steps_by_day), ("calories", kcal_by_day)):
+            try:
+                for item in (await fetch_dr(key, yesterday, today)) or []:
+                    ts = _to_num(item.get("time"))
+                    if ts is None:
+                        continue
+                    day = datetime.fromtimestamp(int(ts), tz=TZ).date().isoformat()
+                    if not (yesterday <= day <= today):
+                        continue
+                    rank = (int(item.get("update_time", 0) or 0), int(item.get("watermark", 0) or 0))
+                    if day not in target or rank > target[day][0]:
+                        target[day] = (rank, item)
+            except Exception:
+                continue
+        for day, (_, step_item) in sorted(steps_by_day.items()):
+            try:
+                sp = parse_fn(step_item)
+                if "steps" not in sp:
+                    continue
+                cp = parse_fn(kcal_by_day[day][1]) if day in kcal_by_day else {}
+                batch.append(DailyActivity(
+                    id=f"mi_fitness_activity_{day}",
+                    provider="mi_fitness",
+                    source_type="cloud_session",
+                    source_record_id=f"daily_report:{day}",
+                    user_id=user_id or "unknown",
+                    timezone="Asia/Shanghai" if region in ("", "cn") else "UTC",
+                    collected_at=datetime.fromtimestamp(int(step_item["time"]), tz=TZ),
+                    date=day,
+                    steps=int(_to_num(sp.get("steps")) or 0),
+                    distance_m=float(_to_num(sp.get("distance")) or 0.0),
+                    active_kcal=float(_to_num(cp.get("calories")) or 0.0),
+                ))
+                have_days.add(day)
+            except Exception:
+                continue
+
+    if today not in have_days and fetch_key and parse_fn:
+        try:
+            raw_steps = await fetch_key("steps", today, today) or []
+            total_steps = 0
+            total_dist = 0.0
+            latest_ts = None
+            for item in raw_steps:
+                try:
+                    p = parse_fn(item)
+                    st_val = _to_num(p.get("steps") or p.get("step"))
+                    if st_val and st_val > 0:
+                        total_steps += int(st_val)
+                    dist_val = _to_num(p.get("distance"))
+                    if dist_val and dist_val > 0:
+                        total_dist += float(dist_val)
+                    ts_val = _to_num(item.get("time"))
+                    if ts_val and (latest_ts is None or ts_val > latest_ts):
+                        latest_ts = ts_val
+                except Exception:
+                    continue
+            if total_steps > 0:
+                batch.append(DailyActivity(
+                    id=f"mi_fitness_activity_{today}",
+                    provider="mi_fitness",
+                    source_type="cloud_session",
+                    source_record_id=f"raw_steps:{today}",
+                    user_id=user_id or "unknown",
+                    timezone="Asia/Shanghai" if region in ("", "cn") else "UTC",
+                    collected_at=datetime.fromtimestamp(int(latest_ts or time.time()), tz=TZ),
+                    date=today,
+                    steps=total_steps,
+                    distance_m=total_dist,
+                    active_kcal=0.0,
+                ))
+        except Exception:
+            pass
+
+    if batch:
+        await asyncio.to_thread(db.insert_records_batch, "daily_activity", batch)
+    return len(batch)
+
+
 # ---------- 主同步循环 ----------
 
 async def poll_once() -> dict:
@@ -1706,14 +2169,41 @@ async def poll_once() -> dict:
             data_types = FALLBACK_DATA_TYPES
 
         synced, failed = [], []
+        sleep_sync_failed = False
+        activity_sync_failed = False
         for dt in data_types:
             try:
                 r = sync.sync_data_type(dt, yesterday, today)
-                if inspect.isawaitable(r):
-                    await r
-                synced.append(dt)
+                res = await r if inspect.isawaitable(r) else r
+                if isinstance(res, dict) and res.get("status") not in (None, "ok"):
+                    err_msg = res.get("error") or res.get("error_code") or res.get("status")
+                    failed.append(f"{dt}: {err_msg}")
+                    if dt == "sleep":
+                        sleep_sync_failed = True
+                    elif dt == "daily_activity":
+                        activity_sync_failed = True
+                else:
+                    synced.append(dt)
             except Exception as exc:
                 failed.append(f"{dt}: {exc}")
+                if dt == "sleep":
+                    sleep_sync_failed = True
+                elif dt == "daily_activity":
+                    activity_sync_failed = True
+
+        q = QueryService(db, user_id)
+
+        if sleep_sync_failed or not (q.get_sleep_sessions(today, today, include_naps=True) or []):
+            rec_count = await _fallback_sync_sleep(adapter, db, user_id, yesterday, today)
+            if sleep_sync_failed and rec_count > 0:
+                failed = [f for f in failed if not f.startswith("sleep:")]
+                synced.append("sleep(fallback)")
+
+        if activity_sync_failed or not (q.get_daily_summaries(today, today) or []):
+            act_count = await _fallback_sync_daily_activity(adapter, db, user_id, yesterday, today)
+            if activity_sync_failed and act_count > 0:
+                failed = [f for f in failed if not f.startswith("daily_activity:")]
+                synced.append("daily_activity(fallback)")
 
         cursor = _load_json(CURSOR_FILE, {})
         if not isinstance(cursor, dict):
@@ -1722,7 +2212,6 @@ async def poll_once() -> dict:
         mens = await probe_menstruation(adapter, week_ago, today, cursor)
         weather = await fetch_weather(now, cursor, cfg)
 
-        q = QueryService(db, user_id)
         baseline = _load_json(baseline_file, {})
         if not isinstance(baseline, dict) or baseline.get("computed_day") != today:
             baseline = compute_baseline(q, now)
@@ -2115,7 +2604,7 @@ def main() -> int:
         return 1
     cmd = sys.argv[1]
     if cmd == "login":
-        return cmd_login()
+        return cmd_login(sys.argv[2:])
     if cmd == "status":
         return cmd_status()
     if cmd == "doctor":
